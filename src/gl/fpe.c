@@ -63,6 +63,8 @@ void APIENTRY_GL4ES fpe_ReleventState_DefaultVertex(fpe_state_t *dest, fpe_state
         dest->light_direction = 0;
         dest->twosided = 0;
         dest->color_material = 0;
+        dest->cm_front_active = 0;
+        dest->cm_back_active = 0;
         dest->cm_front_mode = 0;
         dest->cm_back_mode = 0;
         dest->cm_front_nullexp = 0;
@@ -133,8 +135,10 @@ void APIENTRY_GL4ES fpe_ReleventState_DefaultVertex(fpe_state_t *dest, fpe_state
         dest->fogsource = 0;
         dest->fogdist = 0;
     }
-    if(!dest->point)
+    if(!dest->point) {
         dest->pointsprite = 0;
+        dest->point_smooth = 0;
+    }
     if(!dest->pointsprite) {
         dest->pointsprite_upper = 0;
         dest->pointsprite_coord = 0;
@@ -168,6 +172,8 @@ void APIENTRY_GL4ES fpe_ReleventState(fpe_state_t *dest, fpe_state_t *src, int f
         dest->light_direction = 0;
         dest->twosided = 0;
         dest->color_material = 0;
+        dest->cm_front_active = 0;
+        dest->cm_back_active = 0;
         dest->cm_front_mode = 0;
         dest->cm_back_mode = 0;
         dest->cm_front_nullexp = 0;
@@ -238,8 +244,10 @@ void APIENTRY_GL4ES fpe_ReleventState(fpe_state_t *dest, fpe_state_t *src, int f
         dest->fogsource = 0;
         dest->fogdist = 0;
     }
-    if(!fixed || !dest->point)
+    if(!fixed || !dest->point) {
         dest->pointsprite = 0;
+        dest->point_smooth = 0;
+    }
     if(!fixed || !dest->pointsprite) {
         dest->pointsprite_upper = 0;
         dest->pointsprite_coord = 0;

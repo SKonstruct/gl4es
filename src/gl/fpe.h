@@ -196,6 +196,8 @@ typedef struct fpe_state_s {
     unsigned int alphatest:1;            // alpha test
     unsigned int twosided:1;             // lightmodel: two sided
     unsigned int color_material:1;       // color material enabled
+    unsigned int cm_front_active:1;      // current color tracks front material
+    unsigned int cm_back_active:1;       // current color tracks back material
     unsigned int cm_front_mode:3;        // front color material mode
     unsigned int cm_back_mode:3;         // back color material mode
     unsigned int cm_front_nullexp:1;     // front material shininess is 0
@@ -203,6 +205,7 @@ typedef struct fpe_state_s {
     unsigned int light_separate:1;       // light separate specular color
     unsigned int light_localviewer:1;    // light local viewer
     unsigned int point:1;                // point rendering
+    unsigned int point_smooth:1;         // GL_POINT_SMOOTH: round, antialiased points
     unsigned int pointsprite:1;          // point sprite rendering
     unsigned int pointsprite_coord:1;    // point sprite coord replace
     unsigned int pointsprite_upper:1;    // if coord is upper left and not lower left

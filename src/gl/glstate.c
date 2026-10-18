@@ -172,6 +172,7 @@ void* NewGLState(void* shared_glstate, int es2only) {
     //raster & viewport
     glstate->raster.raster_zoomx=1.0f;
     glstate->raster.raster_zoomy=1.0f;
+    glstate->raster.rPos_valid = GL_TRUE;
     glstate->raster.map_i2i_size=1;
     glstate->raster.map_i2r_size=1;
     glstate->raster.map_i2g_size=1;
@@ -278,6 +279,8 @@ void* NewGLState(void* shared_glstate, int es2only) {
     glstate->material.front.emission[3] = 1.0f;
     glstate->material.front.colormat = GL_AMBIENT_AND_DIFFUSE;
     memcpy(&glstate->material.back, &glstate->material.front, sizeof(material_t));
+    glstate->material.color_material_face = GL_FRONT_AND_BACK;
+    glstate->material.color_material_mode = GL_AMBIENT_AND_DIFFUSE;
     // Fog
     glstate->fog.mode = GL_EXP;
     glstate->fog.density = 1.0f;
@@ -297,12 +300,18 @@ void* NewGLState(void* shared_glstate, int es2only) {
     glstate->depth.mask = GL_TRUE;
     glstate->depth.Far  = 1.0f;
     glstate->depth.clear= 1.0f;
+    // Line width, mipmap hint
+    glstate->line_width = 1.0f;
+    glstate->mipmap_hint = GL_DONT_CARE;
     // Face
     glstate->face.cull  = GL_BACK;
     glstate->face.front = GL_CCW;
     // Point Sprite
     glstate->pointsprite.size = 1.0f;
-    glstate->pointsprite.sizeMax = 32.0f;   // spec indicate 1., but it seems it's set to hardware limit, so putting 32...
+    // TODO: query from driver - GL starts GL_POINT_SIZE_MAX at the largest
+    // point size the implementation supports (GL_ALIASED_POINT_SIZE_RANGE);
+    // 32 draws larger points too small.
+    glstate->pointsprite.sizeMax = 32.0f;
     glstate->pointsprite.fadeThresholdSize = 1.0f;
     glstate->pointsprite.distance[0] = 1.0f;
     glstate->pointsprite.coordOrigin = GL_UPPER_LEFT;
@@ -394,6 +403,8 @@ void* NewGLState(void* shared_glstate, int es2only) {
     LOAD_GLES(glGetIntegerv);
     gles_glGetIntegerv(GL_VIEWPORT, (GLint*)&glstate->raster.viewport);
     gles_glGetIntegerv(GL_SCISSOR_BOX, (GLint*)&glstate->raster.scissor);
+    glstate->raster.viewport_known = 1;
+    glstate->raster.scissor_known = 1;
 #if defined(AMIGAOS4) || defined(__EMSCRIPTEN__)
     }
 #endif
@@ -625,6 +636,8 @@ void ActivateGLState(void* new_glstate) {
         LOAD_GLES(glGetIntegerv);
         gles_glGetIntegerv(GL_VIEWPORT, (GLint*)&newstate->raster.viewport);
         gles_glGetIntegerv(GL_SCISSOR_BOX, (GLint*)&newstate->raster.scissor);
+        newstate->raster.viewport_known = 1;
+        newstate->raster.scissor_known = 1;
     }
     glstate = newstate;
 }

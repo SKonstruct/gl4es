@@ -139,7 +139,19 @@ static void proxy_glEnable(GLenum cap, bool enable, void (APIENTRY_GLES *next)(G
         proxy_GOFPE(GL_LIGHTING, lighting, glstate->fpe_state->lighting=enable);
         proxy_GOFPE(GL_NORMALIZE, normalize, glstate->fpe_state->normalize=enable);
         proxy_GOFPE(GL_RESCALE_NORMAL, normal_rescale, glstate->fpe_state->rescaling=enable);
-        proxy_GOFPE(GL_COLOR_MATERIAL, color_material, glstate->fpe_state->color_material=enable);
+        case GL_COLOR_MATERIAL:
+            if(glstate->enable.color_material != enable) {
+                FLUSH_BEGINEND;
+                glstate->enable.color_material = enable;
+                if(glstate->fpe_state) {
+                    glstate->fpe_state->color_material = enable;
+                    gl4es_glColorMaterialSync();
+                } else {
+                    next(cap);
+                    gl4es_glColorMaterialSync();
+                }
+            }
+            break;
 
         // point sprite
         proxy_GOFPE(GL_POINT_SPRITE, pointsprite, glstate->fpe_state->pointsprite=enable); // TODO: plugin fpe stuffs
@@ -150,7 +162,7 @@ static void proxy_glEnable(GLenum cap, bool enable, void (APIENTRY_GLES *next)(G
         proxy_GOFPE(GL_SAMPLE_COVERAGE, sample_coverage, );
         proxy_GOFPE(GL_SAMPLE_ALPHA_TO_COVERAGE, sample_alpha_to_coverage, );
         proxy_GOFPE(GL_SAMPLE_ALPHA_TO_ONE, sample_alpha_to_one, );
-        proxy_GOFPE(GL_POINT_SMOOTH, point_smooth, );
+        proxy_GOFPE(GL_POINT_SMOOTH, point_smooth, glstate->fpe_state->point_smooth=enable);
         proxy_GOFPE(GL_LINE_SMOOTH, line_smooth, );
 
         proxy_GO(GL_POLYGON_OFFSET_FILL, polyfill_offset);
