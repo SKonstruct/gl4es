@@ -3,6 +3,7 @@
 #include "../glx/hardext.h"
 #include "debug.h"
 #include "gl4es.h"
+#include "framebuffers.h"
 #include "glstate.h"
 #include "init.h"
 #include "loader.h"
@@ -163,6 +164,8 @@ AliasExport(void,glBlendEquationSeparate,,(GLenum modeRGB, GLenum modeA));
 AliasExport(void,glBlendEquationSeparate,EXT,(GLenum modeRGB, GLenum modeA));
 
 void APIENTRY_GL4ES gl4es_glBlendFunc(GLenum sfactor, GLenum dfactor) {
+    if(gl4es_skgfx_hooks.blendfunc && gl4es_skgfx_hooks.blendfunc(sfactor, dfactor))
+        return;
     if(!glstate->list.pending) 
         PUSH_IF_COMPILING(glBlendFunc)
 

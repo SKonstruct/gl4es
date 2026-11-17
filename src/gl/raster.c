@@ -6,6 +6,7 @@
 #include "blit.h"
 #include "debug.h"
 #include "gl4es.h"
+#include "framebuffers.h"
 #include "glstate.h"
 #include "init.h"
 #include "list.h"
@@ -79,6 +80,8 @@ void APIENTRY_GL4ES gl4es_glWindowPos3f(GLfloat x, GLfloat y, GLfloat z) {
 }
 
 void APIENTRY_GL4ES gl4es_glViewport(GLint x, GLint y, GLsizei width, GLsizei height) {
+	if(gl4es_skgfx_hooks.viewport)
+		gl4es_skgfx_hooks.viewport(glstate->fbo.current_fb->id == 0, &x, &y, &width, &height);
 	if (glstate->fbo.current_fb->id != 0) {
     	gltexture_t *tex = gl4es_getTexture(glstate->fbo.current_fb->t_color[0], glstate->fbo.current_fb->color[0]);
 		if (tex->fbtex_ratio > 0.0f) {
@@ -118,6 +121,8 @@ void APIENTRY_GL4ES gl4es_glViewport(GLint x, GLint y, GLsizei width, GLsizei he
 }
 
 void APIENTRY_GL4ES gl4es_glScissor(GLint x, GLint y, GLsizei width, GLsizei height) {
+	if(gl4es_skgfx_hooks.scissor)
+		gl4es_skgfx_hooks.scissor(glstate->fbo.current_fb->id == 0, &x, &y, &width, &height);
 	if (glstate->fbo.current_fb->id != 0) {
     	gltexture_t *tex = gl4es_getTexture(glstate->fbo.current_fb->t_color[0], glstate->fbo.current_fb->color[0]);
 		if (tex->fbtex_ratio > 0.0f) {

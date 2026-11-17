@@ -2,6 +2,21 @@
 #define _GL4ES_FRAMEBUFFERS_H_
 
 #include "gles.h"
+#include "attributes.h"
+
+/* Hooks for the host app's present pass (SKapsule's skgfx: render scale, sharpening, a separate
+   HUD layer). All NULL unless the host sets them, so nothing changes for anyone else. The host
+   drives GL through the gl4es_ entry points, so the state cache stays right. */
+typedef struct {
+    void (*ortho)(double left, double right, double bottom, double top, int on_default_fb);
+    void (*draw)(int depth_test);
+    void (*viewport)(int on_default_fb, GLint *x, GLint *y, GLsizei *width, GLsizei *height);
+    void (*scissor)(int on_default_fb, GLint *x, GLint *y, GLsizei *width, GLsizei *height);
+    int (*blendfunc)(GLenum sfactor, GLenum dfactor);   /* nonzero: handled */
+} gl4es_skgfx_hooks_t;
+EXPORT extern gl4es_skgfx_hooks_t gl4es_skgfx_hooks;
+/* Makes glBindFramebuffer(0) land on `fbo` (0 = the window), and rebinds if the game is on it. */
+EXPORT void gl4es_skgfx_set_main_framebuffer(GLuint fbo);
 
 void APIENTRY_GL4ES gl4es_glGenerateMipmap(GLenum target);
 void APIENTRY_GL4ES gl4es_glGenFramebuffers(GLsizei n, GLuint *ids);

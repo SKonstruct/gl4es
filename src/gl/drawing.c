@@ -4,6 +4,7 @@
 #include "fpe.h"
 #include "gl4es.h"
 #include "gles.h"
+#include "framebuffers.h"
 #include "glstate.h"
 #include "init.h"
 #include "line.h"
@@ -458,6 +459,7 @@ if(count>500000) return;
 #define MAX_BATCH  globals4es.maxbatch
 
 void APIENTRY_GL4ES gl4es_glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void *indices) {
+    if(gl4es_skgfx_hooks.draw) gl4es_skgfx_hooks.draw(glstate->enable.depth_test);
     DBG(printf("glDrawRangeElements(%s, %i, %i, %i, %s, @%p), inlist=%i, pending=%d\n", PrintEnum(mode), start, end, count, PrintEnum(type), indices, (glstate->list.active)?1:0, glstate->list.pending);)
     count = adjust_vertices(mode, count);
     
@@ -562,6 +564,7 @@ AliasExport(void,glDrawRangeElements,EXT,(GLenum mode,GLuint start,GLuint end,GL
 
 
 void APIENTRY_GL4ES gl4es_glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid *indices) {
+    if(gl4es_skgfx_hooks.draw) gl4es_skgfx_hooks.draw(glstate->enable.depth_test);
     DBG(printf("glDrawElements(%s, %d, %s, %p), vtx=%p map=%p, pending=%d\n", PrintEnum(mode), count, PrintEnum(type), indices, (glstate->vao->vertex)?glstate->vao->vertex->data:NULL, (glstate->vao->elements)?glstate->vao->elements->data:NULL, glstate->list.pending);)
     // TODO: split for count > 65535?
     // special check for QUADS and TRIANGLES that need multiple of 4 or 3 vertex...
@@ -670,6 +673,7 @@ void APIENTRY_GL4ES gl4es_glDrawElements(GLenum mode, GLsizei count, GLenum type
 AliasExport(void,glDrawElements,,(GLenum mode, GLsizei count, GLenum type, const GLvoid *indices));
 
 void APIENTRY_GL4ES gl4es_glDrawArrays(GLenum mode, GLint first, GLsizei count) {
+    if(gl4es_skgfx_hooks.draw) gl4es_skgfx_hooks.draw(glstate->enable.depth_test);
     DBG(printf("glDrawArrays(%s, %d, %d), list=%p pending=%d\n", PrintEnum(mode), first, count, glstate->list.active, glstate->list.pending);)
     // special check for QUADS and TRIANGLES that need multiple of 4 or 3 vertex...
     count = adjust_vertices(mode, count);

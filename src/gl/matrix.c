@@ -7,6 +7,7 @@
 #include "debug.h"
 #include "fpe.h"
 #include "gl4es.h"
+#include "framebuffers.h"
 #include "glstate.h"
 #include "init.h"
 #include "loader.h"
@@ -427,6 +428,8 @@ DBG(printf("glOrthof(%f, %f, %f, %f, %f, %f), list=%p\n", left, right, top, bott
 	                                  tmp[3+12] = 1.0f;
 
 	gl4es_glMultMatrixf(tmp);
+	if(gl4es_skgfx_hooks.ortho && !glstate->list.active)
+		gl4es_skgfx_hooks.ortho(left, right, bottom, top, glstate->fbo.current_fb->id == 0);
 }
 
 void APIENTRY_GL4ES gl4es_glFrustumf(GLfloat left,	GLfloat right, GLfloat bottom, GLfloat top,	GLfloat nearVal, GLfloat farVal) {

@@ -1846,3 +1846,13 @@ AliasExport(void,glClearNamedFramebufferiv,EXT,(GLuint framebuffer, GLenum buffe
 AliasExport(void,glClearNamedFramebufferuiv,EXT,(GLuint framebuffer, GLenum buffer, GLint drawbuffer, const GLuint *value));
 AliasExport(void,glClearNamedFramebufferfv,EXT,(GLuint framebuffer, GLenum buffer, GLint drawbuffer, const GLfloat *value));
 AliasExport(void,glClearNamedFramebufferfi,EXT,(GLuint framebuffer, GLenum buffer, GLint drawbuffer, GLfloat depth, GLint stencil));
+
+// Host present-pass support (see framebuffers.h)
+gl4es_skgfx_hooks_t gl4es_skgfx_hooks;
+
+void gl4es_skgfx_set_main_framebuffer(GLuint fbo) {
+    LOAD_GLES2_OR_OES(glBindFramebuffer);
+    glstate->fbo.mainfbo_fbo = fbo;
+    if(glstate->fbo.current_fb == glstate->fbo.fbo_0)
+        gles_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+}
