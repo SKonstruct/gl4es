@@ -1,5 +1,6 @@
 #include <gl4eshint.h>
 #include "../glx/hardext.h"
+#include "accum.h"
 #include "debug.h"
 #include "gl4es.h"
 #include "glstate.h"
@@ -7,7 +8,12 @@
 #include "loader.h"
 #include "light.h"
 #include "matvec.h"
+#include "line.h"
 #include "texgen.h"
+
+#ifndef GL_LINE_WIDTH_GRANULARITY
+#define GL_LINE_WIDTH_GRANULARITY 0x0B23
+#endif
 
 //#define DEBUG
 #ifdef DEBUG
@@ -315,6 +321,15 @@ int gl4es_commonGet(GLenum pname, GLfloat *params) {
         case GL_DOUBLEBUFFER:
             *params = 1;    // Fake double buffering...
             break;
+        case GL_POLYGON_OFFSET_FACTOR:
+            *params = glstate->polygon_offset_factor;
+            break;
+        case GL_POLYGON_OFFSET_UNITS:
+            *params = glstate->polygon_offset_units;
+            break;
+        case GL_LINE_WIDTH_GRANULARITY:
+            *params = 1.0f;
+            break;
         case GL_MAX_ELEMENTS_INDICES:
             *params = 1024;
             break;
@@ -328,6 +343,13 @@ int gl4es_commonGet(GLenum pname, GLfloat *params) {
         case GL_AUX_BUFFERS:
             *params = 0;
             break;
+        case GL_ACCUM_RED_BITS:
+        case GL_ACCUM_GREEN_BITS:
+        case GL_ACCUM_BLUE_BITS:
+        case GL_ACCUM_ALPHA_BITS:
+            // accum-buffer FBO emulation (accum.c): 16 / 8 / 0 (= none)
+            *params = gl4es_accum_get_bits();
+            break;
         case GL_LINE_WIDTH:
             *params = glstate->line_width;
             break;
@@ -339,6 +361,12 @@ int gl4es_commonGet(GLenum pname, GLfloat *params) {
             break;
         case GL_MAX_TEXTURE_COORDS:
             *params = hardext.maxtex;
+            break;
+        case GL_ACTIVE_TEXTURE:
+            *params = GL_TEXTURE0 + glstate->texture.active;
+            break;
+        case GL_CLIENT_ACTIVE_TEXTURE:
+            *params = GL_TEXTURE0 + glstate->texture.client;
             break;
         case GL_PACK_ALIGNMENT:
             *params = glstate->texture.pack_align;
@@ -638,6 +666,11 @@ int gl4es_commonGet(GLenum pname, GLfloat *params) {
         case GL_SHADE_MODEL:
             *params=glstate->shademodel;
             break;
+        case GL_EDGE_FLAG:
+            /* CPU-only state (see gl4es_glEdgeFlag): GLES has no edge flag, so
+             * without this the query falls through and raises GL_INVALID_ENUM. */
+            *params=glstate->edgeflag;
+            break;
         case GL_ALPHA_TEST_FUNC:
             *params=glstate->alphafunc;
             break;
@@ -748,7 +781,7 @@ int gl4es_commonGet(GLenum pname, GLfloat *params) {
             break;
         case GL_FOG_HINT:
             if(hardext.esversion==1) return 0; // fall back to actual glGet
-            *params=GL_DONT_CARE;
+            *params=glstate->fog_hint;
             break;
         case GL_TEXTURE_COMPRESSION_HINT:
             *params=GL_DONT_CARE;
@@ -881,6 +914,15 @@ void APIENTRY_GL4ES gl4es_glGetIntegerv(GLenum pname, GLint *params) {
         case GL_ALIASED_POINT_SIZE_RANGE:
             gles_glGetIntegerv(GL_ALIASED_POINT_SIZE_RANGE, params);
             break;
+        case GL_SMOOTH_LINE_WIDTH_RANGE: /* also GL_LINE_WIDTH_RANGE 0x0B22 */
+        case GL_ALIASED_LINE_WIDTH_RANGE:
+            if (hardext.maxlinewidth > 1) {
+                gles_glGetIntegerv(GL_ALIASED_LINE_WIDTH_RANGE, params);
+            } else {
+                params[0] = 1;
+                params[1] = (GLint)GL4ES_EMULATED_LINE_WIDTH_MAX;
+            }
+            break;
         case GL_NUM_COMPRESSED_TEXTURE_FORMATS:
             gles_glGetIntegerv(GL_NUM_COMPRESSED_TEXTURE_FORMATS, params);
             (*params)+=4;	// adding fake DXTc
@@ -962,6 +1004,14 @@ void APIENTRY_GL4ES gl4es_glGetIntegerv(GLenum pname, GLint *params) {
         case GL_DEPTH_CLEAR_VALUE:
             params[0] = glstate->depth.clear*2147483647.0;
             break;
+        case GL_ACCUM_CLEAR_VALUE: {
+            // [-1, 1] maps onto [-INT_MAX, INT_MAX], like the clear color's [0, 1]
+            GLfloat c[4];
+            gl4es_accum_get_clear(c);
+            for (int i=0; i<4; i++)
+                params[i] = c[i]*2147483647.0;
+            break;
+        }
         default:
             errorGL();
             gles_glGetIntegerv(pname, params);
@@ -981,6 +1031,15 @@ void APIENTRY_GL4ES gl4es_glGetFloatv(GLenum pname, GLfloat *params) {
         case GL_POINT_SIZE_RANGE:
         case GL_ALIASED_POINT_SIZE_RANGE:
             gles_glGetFloatv(GL_ALIASED_POINT_SIZE_RANGE, params);
+            break;
+        case GL_SMOOTH_LINE_WIDTH_RANGE: /* also GL_LINE_WIDTH_RANGE 0x0B22 */
+        case GL_ALIASED_LINE_WIDTH_RANGE:
+            if (hardext.maxlinewidth > 1) {
+                gles_glGetFloatv(GL_ALIASED_LINE_WIDTH_RANGE, params);
+            } else {
+                params[0] = 1.f;
+                params[1] = GL4ES_EMULATED_LINE_WIDTH_MAX;
+            }
             break;
         case GL_TRANSPOSE_PROJECTION_MATRIX:
             matrix_transpose(TOP(projection_matrix), params);
@@ -1035,6 +1094,9 @@ void APIENTRY_GL4ES gl4es_glGetFloatv(GLenum pname, GLfloat *params) {
         case GL_DEPTH_CLEAR_VALUE:
             params[0] = glstate->depth.clear;
             break;
+        case GL_ACCUM_CLEAR_VALUE:
+            gl4es_accum_get_clear(params);
+            break;
         case GL_VIEWPORT:
             if (!getter_viewport4(params))
                 gles_glGetFloatv(GL_VIEWPORT, params);
@@ -1068,6 +1130,16 @@ void APIENTRY_GL4ES gl4es_glGetDoublev(GLenum pname, GLdouble *params) {
         case GL_POINT_SIZE_RANGE:
         case GL_ALIASED_POINT_SIZE_RANGE:
             gles_glGetFloatv(GL_ALIASED_POINT_SIZE_RANGE, tmp);
+            params[0] = tmp[0]; params[1] = tmp[1];
+            break;
+        case GL_SMOOTH_LINE_WIDTH_RANGE: /* also GL_LINE_WIDTH_RANGE 0x0B22 */
+        case GL_ALIASED_LINE_WIDTH_RANGE:
+            if (hardext.maxlinewidth > 1) {
+                gles_glGetFloatv(GL_ALIASED_LINE_WIDTH_RANGE, tmp);
+            } else {
+                tmp[0] = 1.f;
+                tmp[1] = GL4ES_EMULATED_LINE_WIDTH_MAX;
+            }
             params[0] = tmp[0]; params[1] = tmp[1];
             break;
         case GL_TRANSPOSE_PROJECTION_MATRIX:
@@ -1135,6 +1207,10 @@ void APIENTRY_GL4ES gl4es_glGetDoublev(GLenum pname, GLdouble *params) {
             break;
         case GL_DEPTH_CLEAR_VALUE:
             params[0] = glstate->depth.clear;
+            break;
+        case GL_ACCUM_CLEAR_VALUE:
+            gl4es_accum_get_clear(tmp);
+            for (int i=0; i<4; i++) params[i] = tmp[i];
             break;
         case GL_VIEWPORT:
             if (getter_viewport4(tmp)) {

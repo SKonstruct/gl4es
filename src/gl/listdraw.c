@@ -11,6 +11,26 @@
 #include "render.h"
 #include "fpe.h"
 
+/* Temporary projection-row bias for polygon-mode lines when
+ * GL_POLYGON_OFFSET_LINE is on. GLES fill-offset does not apply to
+ * GL_LINES; cached object-space verts are never written.
+ * TODO: only shaders that use the projection matrix get the bias; a program
+ * that writes gl_Position without it isn't offset. */
+static int begin_polygon_line_zbias(int from_polygon_mode, gl4es_mvp_save_t *saved)
+{
+    if (!from_polygon_mode || !glstate->enable.polyline_offset)
+        return 0;
+    gl4es_mvp_save(saved);
+    gl4es_mvp_poke_proj_zbias(gl4es_polygon_offset_ndc_d());
+    return 1;
+}
+
+static void end_polygon_line_zbias(int applied, const gl4es_mvp_save_t *saved)
+{
+    if (applied)
+        gl4es_mvp_restore(saved);
+}
+
 /* return 1 if failed, 2 if succeed */
 typedef struct array2vbo_s {
     uintptr_t   real_base;
@@ -239,6 +259,89 @@ void listInactiveVBO(renderlist_t* list, save_vbo_t* saved) {
     }
 }
 
+/* Build boundary indices from vertex-order flags and modeinit_t.vlen.  The
+ * caller allocates four indices per vertex; return -1 for a topology that
+ * cannot be reconstructed within that bound so it can fall back to
+ * fill_lineIndices().  GL_QUAD_STRIP fits the allocation. */
+#define EDGE_EMIT(a, b)                                   \
+    do {                                                  \
+        if (edgeflag[(a)]) {                              \
+            ind_line[k++] = (GLushort)(a);                \
+            ind_line[k++] = (GLushort)(b);                \
+        }                                                 \
+    } while (0)
+#define EDGE_ALWAYS(a, b)                                 \
+    do {                                                  \
+        ind_line[k++] = (GLushort)(a);                    \
+        ind_line[k++] = (GLushort)(b);                    \
+    } while (0)
+
+static int build_lineIndices_edgeflag(const modeinit_t *modes, int length,
+                                      int total_verts,
+                                      const GLubyte *edgeflag,
+                                      GLushort *ind_line)
+{
+    int k = 0;
+    int start = 0;
+    for (int m = 0; m < length; ++m) {
+        /* The last block's recorded span can lag the list's final length
+         * (rlEnd trims, and a block is stamped as the next one opens), so the
+         * tail always runs to the real vertex count. */
+        int end = (m + 1 < length) ? modes[m].vlen : total_verts;
+        if (end > total_verts)
+            end = total_verts;
+        if (end < start)
+            return -1;      /* bookkeeping we do not trust: use the old path */
+        int len = end - start;
+        if (len == 0)
+            continue;
+        switch (modes[m].mode_init) {
+            case GL_TRIANGLES:
+                for (int i = 0; i + 2 < len; i += 3) {
+                    int a = start + i;
+                    EDGE_EMIT(a + 0, a + 1);
+                    EDGE_EMIT(a + 1, a + 2);
+                    EDGE_EMIT(a + 2, a + 0);
+                }
+                break;
+            case GL_QUADS:
+                for (int i = 0; i + 3 < len; i += 4) {
+                    int a = start + i;
+                    EDGE_EMIT(a + 0, a + 1);
+                    EDGE_EMIT(a + 1, a + 2);
+                    EDGE_EMIT(a + 2, a + 3);
+                    EDGE_EMIT(a + 3, a + 0);
+                }
+                break;
+            case GL_QUAD_STRIP:
+                /* quad q is bounded by v(2q) -> v(2q+1) -> v(2q+3) -> v(2q+2);
+                 * GL ignores edge flags for strips, so all four are drawn */
+                for (int i = 0; i + 3 < len; i += 2) {
+                    int a = start + i;
+                    EDGE_ALWAYS(a + 0, a + 1);
+                    EDGE_ALWAYS(a + 1, a + 3);
+                    EDGE_ALWAYS(a + 3, a + 2);
+                    EDGE_ALWAYS(a + 2, a + 0);
+                }
+                break;
+            case GL_POLYGON:
+                if (len > 2) {
+                    for (int i = 0; i < len - 1; ++i)
+                        EDGE_EMIT(start + i, start + i + 1);
+                    EDGE_EMIT(start + len - 1, start);
+                }
+                break;
+            default:
+                return -1;
+        }
+        start = end;
+    }
+    return k;
+}
+
+#undef EDGE_EMIT
+#undef EDGE_ALWAYS
+
 int fill_lineIndices(modeinit_t *modes, int length, GLenum mode, GLushort* indices, GLushort *ind_line)
 {
     #define ind(a)  indices?indices[a]:(a)
@@ -249,6 +352,17 @@ int fill_lineIndices(modeinit_t *modes, int length, GLenum mode, GLushort* indic
         int len = modes[k].ilen;
         switch (mode) {
             case GL_TRIANGLE_STRIP:
+                if (mode_init==GL_QUAD_STRIP) {
+                    /* Quad q is bounded by v(2q)->v(2q+1)->v(2q+3)->v(2q+2). */
+                    for (; i+3<len; i+=2) {
+                        ind_line[k++] = ind(i+0); ind_line[k++] = ind(i+1);
+                        ind_line[k++] = ind(i+1); ind_line[k++] = ind(i+3);
+                        ind_line[k++] = ind(i+3); ind_line[k++] = ind(i+2);
+                        ind_line[k++] = ind(i+2); ind_line[k++] = ind(i+0);
+                    }
+                    i = len;
+                    break;
+                }
                 // first 3 points a triangle, then a 2 lines per new point
                 if (len>2) {
                     ind_line[k++] = ind(i+0); ind_line[k++] = ind(i+1);
@@ -271,7 +385,8 @@ int fill_lineIndices(modeinit_t *modes, int length, GLenum mode, GLushort* indic
                             ind_line[k++] = ind(i+0); ind_line[k++] = ind(i+1);
                         }
                     }
-                } else if(mode_init==GL_POLYGON) {
+                } else if(mode_init==GL_POLYGON || mode_init==GL_QUADS) {
+                    /* A lone GL_QUADS block is a four-vertex fan; walk its ring. */
                     if (len) {
                         int z = i;
                         ind_line[k++] = ind(i+0); ind_line[k++] = ind(i+1);
@@ -383,6 +498,129 @@ int fill_lineIndices(modeinit_t *modes, int length, GLenum mode, GLushort* indic
     return k;
 }
 
+/* WebGL's client-side glDrawElements path is unusually expensive: Emscripten
+ * has to upload the index array and scan it to discover the client vertex
+ * range for every draw.  Polygon-mode lines are generated indices, so expand
+ * the enabled arrays in that order and use glDrawArrays(GL_LINES) instead.
+ *
+ * Keep this ES2+ only.  The ES1 path can synthesize texture coordinates and
+ * final colors below, after this point, and still uses the indexed fallback.
+ * And keep it to Emscripten: native drivers read client-side arrays in place,
+ * so there the expansion is only extra copying. */
+#ifdef __EMSCRIPTEN__
+#define LINE_ARRAYS 1
+#else
+#define LINE_ARRAYS 0
+#endif
+static GLfloat *expand_line_array(const GLfloat *src, int stride,
+                                  int components, const GLushort *indices,
+                                  int count)
+{
+    if (!src)
+        return NULL;
+    if (!stride)
+        stride = components * (int)sizeof(GLfloat);
+    GLfloat *dst = (GLfloat *)malloc((size_t)count * components * sizeof(GLfloat));
+    if (!dst)
+        return NULL;
+    for (int i = 0; i < count; ++i) {
+        const GLfloat *item = (const GLfloat *)((const char *)src +
+                                                (size_t)indices[i] * stride);
+        memcpy(dst + (size_t)i * components, item,
+               (size_t)components * sizeof(GLfloat));
+    }
+    return dst;
+}
+
+static int build_line_arrays(line_arrays_t *arrays, const renderlist_t *list,
+                             const GLushort *indices, int count)
+{
+    if (!list->vert)
+        return 0;
+    memset(arrays, 0, sizeof(*arrays));
+    arrays->count = count;
+    arrays->vert = expand_line_array(list->vert, list->vert_stride, 4,
+                                     indices, count);
+    if (list->vert && !arrays->vert)
+        goto failed;
+    arrays->normal = expand_line_array(list->normal, list->normal_stride, 3,
+                                       indices, count);
+    if (list->normal && !arrays->normal)
+        goto failed;
+    arrays->color = expand_line_array(list->color, list->color_stride, 4,
+                                      indices, count);
+    if (list->color && !arrays->color)
+        goto failed;
+    arrays->secondary = expand_line_array(list->secondary,
+                                          list->secondary_stride, 4,
+                                          indices, count);
+    if (list->secondary && !arrays->secondary)
+        goto failed;
+    arrays->fogcoord = expand_line_array(list->fogcoord, list->fogcoord_stride,
+                                         1, indices, count);
+    if (list->fogcoord && !arrays->fogcoord)
+        goto failed;
+    for (int a = 0; a < list->maxtex; ++a) {
+        arrays->tex[a] = expand_line_array(list->tex[a], list->tex_stride[a],
+                                           4, indices, count);
+        if (list->tex[a] && !arrays->tex[a])
+            goto failed;
+    }
+    return 1;
+
+failed:
+    clear_line_arrays(arrays);
+    return 0;
+}
+
+static int line_arrays_to_vbo(line_arrays_t *arrays, const renderlist_t *list)
+{
+    renderlist_t expanded = {0};
+    expanded.len = arrays->count;
+    expanded.vert = arrays->vert;
+    expanded.normal = arrays->normal;
+    expanded.color = arrays->color;
+    expanded.secondary = arrays->secondary;
+    expanded.fogcoord = arrays->fogcoord;
+    expanded.maxtex = list->maxtex;
+    for (int a = 0; a < list->maxtex; ++a)
+        expanded.tex[a] = arrays->tex[a];
+    if (list2VBO(&expanded) != 2)
+        return 0;
+    arrays->vbo_array = expanded.vbo_array;
+    arrays->vbo_vert = expanded.vbo_vert;
+    arrays->vbo_normal = expanded.vbo_normal;
+    arrays->vbo_color = expanded.vbo_color;
+    arrays->vbo_secondary = expanded.vbo_secondary;
+    arrays->vbo_fogcoord = expanded.vbo_fogcoord;
+    for (int a = 0; a < list->maxtex; ++a)
+        arrays->vbo_tex[a] = expanded.vbo_tex[a];
+    return 1;
+}
+
+static void line_arrays_vbo_view(renderlist_t *view,
+                                 const line_arrays_t *arrays,
+                                 int maxtex)
+{
+    memset(view, 0, sizeof(*view));
+    view->vert = arrays->vert;
+    view->normal = arrays->normal;
+    view->color = arrays->color;
+    view->secondary = arrays->secondary;
+    view->fogcoord = arrays->fogcoord;
+    view->maxtex = maxtex;
+    view->vbo_array = arrays->vbo_array;
+    view->vbo_vert = arrays->vbo_vert;
+    view->vbo_normal = arrays->vbo_normal;
+    view->vbo_color = arrays->vbo_color;
+    view->vbo_secondary = arrays->vbo_secondary;
+    view->vbo_fogcoord = arrays->vbo_fogcoord;
+    for (int a = 0; a < maxtex; ++a) {
+        view->tex[a] = arrays->tex[a];
+        view->vbo_tex[a] = arrays->vbo_tex[a];
+    }
+}
+
 void draw_renderlist(renderlist_t *list) {
     if (!list) return;
     // go to 1st...
@@ -407,6 +645,7 @@ void draw_renderlist(renderlist_t *list) {
     GLint needclean[MAX_TEX] = {0};
     bool stipple;
     int stipple_tmu;
+    int stipple_saved_maxtex = 0;
     GLenum stipple_env;
     GLenum stipple_afunc;
     GLfloat stipple_aref;
@@ -556,25 +795,84 @@ void draw_renderlist(renderlist_t *list) {
         if(!use_vbo_indices &&  (hardext.esversion==1 || globals4es.usevbo==0 || !list->name)) {
             use_vbo_indices = 1;
         }
-        if (list->vert) {
+        indices = list->indices;
+        line_arrays_t transient_line_arrays = {0};
+        line_arrays_t *line_arrays = &transient_line_arrays;
+        int use_line_arrays = 0;
+        if (LINE_ARRAYS && hardext.esversion > 1 && glstate->render_mode != GL_SELECT &&
+                glstate->polygon_mode == GL_LINE &&
+                list->mode_init >= GL_TRIANGLES) {
+            int source_count = indices ? list->ilen : list->len;
+            if (!list->ind_lines) {
+                list->ind_lines = (GLushort *)malloc(
+                    sizeof(GLushort) * (source_count * 4 + 2));
+                if (list->ind_lines) {
+                    modeinit_t tmp;
+                    tmp.mode_init = list->mode_init;
+                    tmp.ilen = source_count;
+                    tmp.vlen = list->len;
+                    int ef_k = -1;
+                    if (list->edgeflag)
+                        ef_k = build_lineIndices_edgeflag(
+                            list->mode_inits ? list->mode_inits : &tmp,
+                            list->mode_inits ? list->mode_init_len : 1,
+                            list->len, list->edgeflag, list->ind_lines);
+                    list->ind_line = (ef_k >= 0) ? ef_k : fill_lineIndices(
+                        list->mode_inits ? list->mode_inits : &tmp,
+                        list->mode_inits ? list->mode_init_len : 1,
+                        list->mode, indices, list->ind_lines);
+                }
+            }
+            if (list->ind_lines && list->ind_line > 0 &&
+                    list->line_arrays_cacheable) {
+                if (!list->line_arrays) {
+                    line_arrays_t *cached = (line_arrays_t *)calloc(
+                        1, sizeof(line_arrays_t));
+                    if (cached && build_line_arrays(
+                            cached, list, list->ind_lines, list->ind_line)) {
+                        list->line_arrays = cached;
+                    } else
+                        free(cached);
+                }
+                if (list->line_arrays) {
+                    line_arrays = list->line_arrays;
+                    use_line_arrays = 1;
+                }
+            }
+            if (!use_line_arrays && list->ind_lines && list->ind_line > 0)
+                use_line_arrays = build_line_arrays(
+                    line_arrays, list, list->ind_lines, list->ind_line);
+            if (use_line_arrays)
+                use_vbo_array = 1;
+        }
+        GLfloat *draw_vert = use_line_arrays ? line_arrays->vert : list->vert;
+        GLfloat *draw_normal = use_line_arrays ? line_arrays->normal : list->normal;
+        GLfloat *draw_color = use_line_arrays ? line_arrays->color : list->color;
+        GLfloat *draw_secondary = use_line_arrays ? line_arrays->secondary : list->secondary;
+        GLfloat *draw_fogcoord = use_line_arrays ? line_arrays->fogcoord : list->fogcoord;
+        int draw_vert_stride = use_line_arrays ? 0 : list->vert_stride;
+        int draw_normal_stride = use_line_arrays ? 0 : list->normal_stride;
+        int draw_color_stride = use_line_arrays ? 0 : list->color_stride;
+        int draw_secondary_stride = use_line_arrays ? 0 : list->secondary_stride;
+        int draw_fogcoord_stride = use_line_arrays ? 0 : list->fogcoord_stride;
+
+        if (draw_vert) {
             fpe_glEnableClientState(GL_VERTEX_ARRAY);
-            gles_glVertexPointer(4, GL_FLOAT, list->vert_stride, list->vert);
+            gles_glVertexPointer(4, GL_FLOAT, draw_vert_stride, draw_vert);
         } else {
             fpe_glDisableClientState(GL_VERTEX_ARRAY);
         }
 
-        if (list->normal) {
+        if (draw_normal) {
             fpe_glEnableClientState(GL_NORMAL_ARRAY);
-            gles_glNormalPointer(GL_FLOAT, list->normal_stride, list->normal);
+            gles_glNormalPointer(GL_FLOAT, draw_normal_stride, draw_normal);
         } else {
             fpe_glDisableClientState(GL_NORMAL_ARRAY);
         }
-    
-        indices = list->indices;
 
         if(glstate->raster.bm_drawing)
             bitmap_flush();
-        if (list->color) {
+        if (draw_color) {
             fpe_glEnableClientState(GL_COLOR_ARRAY);
             if (glstate->enable.color_sum && (list->secondary) && hardext.esversion==1 && !list->use_glstate) {
                 if(!list->final_colors) {
@@ -593,23 +891,23 @@ void draw_renderlist(renderlist_t *list) {
                 gles_glColorPointer(4, GL_FLOAT, 0, list->final_colors);
             } else {
 //printf("colors=%f, %f, %f, %f / %f, %f, %f, %f\n", list->color[0],list->color[1],list->color[2],list->color[3], list->color[4],list->color[5],list->color[6],list->color[7]);
-                gles_glColorPointer(4, GL_FLOAT, list->color_stride, list->color);
+                gles_glColorPointer(4, GL_FLOAT, draw_color_stride, draw_color);
             }
         } else {
             fpe_glDisableClientState(GL_COLOR_ARRAY);
         }
         if(hardext.esversion > 1) {
             // secondary color only on ES2+
-            if (glstate->enable.color_sum && (list->secondary)) {
+            if (glstate->enable.color_sum && draw_secondary) {
                 fpe_glEnableClientState(GL_SECONDARY_COLOR_ARRAY);
-                fpe_glSecondaryColorPointer(4, GL_FLOAT, list->secondary_stride, list->secondary);
+                fpe_glSecondaryColorPointer(4, GL_FLOAT, draw_secondary_stride, draw_secondary);
             } else {
                 fpe_glDisableClientState(GL_SECONDARY_COLOR_ARRAY);
             }
             // fog coord only on ES2+
-            if ((glstate->fog.coord_src==GL_FOG_COORD) && (list->fogcoord)) {
+            if ((glstate->fog.coord_src==GL_FOG_COORD) && draw_fogcoord) {
                 fpe_glEnableClientState(GL_FOG_COORD_ARRAY);
-                fpe_glFogCoordPointer(GL_FLOAT, list->fogcoord_stride, list->fogcoord);
+                fpe_glFogCoordPointer(GL_FLOAT, draw_fogcoord_stride, draw_fogcoord);
             } else {
                 fpe_glDisableClientState(GL_FOG_COORD_ARRAY);
             }
@@ -655,6 +953,9 @@ void draw_renderlist(renderlist_t *list) {
             bind_stipple_tex();
             modeinit_t tmp; tmp.mode_init = list->mode_init; tmp.ilen=list->ilen?list->ilen:list->len;
             list->tex[stipple_tmu] = gen_stipple_tex_coords(list->vert, list->indices, list->mode_inits?list->mode_inits:&tmp, list->vert_stride, list->mode_inits?list->mode_init_len:1, (list->use_glstate)?(list->vert+8+stipple_tmu*4):NULL);
+            stipple_saved_maxtex = list->maxtex;
+            if (list->tex[stipple_tmu] && list->maxtex < stipple_tmu + 1)
+                list->maxtex = stipple_tmu + 1;
         }
         #define RS(A, len) if(glstate->texgenedsz[A]<len) {free(glstate->texgened[A]); glstate->texgened[A]=malloc(4*sizeof(GLfloat)*len); glstate->texgenedsz[A]=len; } use_texgen[A]=1
         // cannot use list->maxtex because some TMU can be using TexGen or point sprites...
@@ -718,10 +1019,13 @@ void draw_renderlist(renderlist_t *list) {
         } else {
             // texture loop for ES2+ version
             for (int a=0; a<hardext.maxtex; a++) {
-                if(list->tex[a]) {
+                GLfloat *draw_tex = use_line_arrays ? line_arrays->tex[a] : list->tex[a];
+                if(draw_tex) {
                     TEXTURE(a);
                     fpe_glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-                    gles_glTexCoordPointer(4, GL_FLOAT, list->tex_stride[a], list->tex[a]);
+                    gles_glTexCoordPointer(4, GL_FLOAT,
+                                           use_line_arrays ? 0 : list->tex_stride[a],
+                                           draw_tex);
                 } else {
                     TEXTURE(a);
                     fpe_glDisableClientState(GL_TEXTURE_COORD_ARRAY);
@@ -734,17 +1038,99 @@ void draw_renderlist(renderlist_t *list) {
 
         realize_textures(1);
 
+        /* Wide-line quads: expand from CPU arrays and skip both
+         * list2VBO and line_arrays_to_vbo (and therefore
+         * listActiveVBO). Object-space caches stay unuploaded. */
+        int wide_drew = 0;
+        if (glstate->render_mode != GL_SELECT && gl4es_wide_lines_needed()) {
+            int from_polygon_mode = (glstate->polygon_mode == GL_LINE &&
+                                     list->mode_init >= GL_TRIANGLES);
+            int is_line = from_polygon_mode
+                || list->mode == GL_LINES
+                || list->mode == GL_LINE_STRIP
+                || list->mode == GL_LINE_LOOP;
+            if (is_line) {
+                const GLfloat *wvert;
+                const GLfloat *wcolor;
+                const GLfloat *wsec;
+                const GLfloat *wfog;
+                const GLfloat *wnorm;
+                GLfloat *wtex[MAX_TEX];
+                int wtex_stride[MAX_TEX];
+                int wvert_s, wcolor_s, wsec_s, wfog_s, wnorm_s;
+                GLenum wmode;
+                const GLushort *wind;
+                int wcount;
+                int wmaxtex = list->maxtex;
+                int a;
+                if (use_line_arrays) {
+                    wvert = line_arrays->vert;
+                    wcolor = line_arrays->color;
+                    wsec = line_arrays->secondary;
+                    wfog = line_arrays->fogcoord;
+                    wnorm = line_arrays->normal;
+                    wvert_s = wcolor_s = wsec_s = wfog_s = wnorm_s = 0;
+                    for (a = 0; a < MAX_TEX; a++) {
+                        wtex[a] = (a < wmaxtex) ? line_arrays->tex[a] : NULL;
+                        wtex_stride[a] = 0;
+                    }
+                    wmode = GL_LINES;
+                    wind = NULL;
+                    wcount = line_arrays->count;
+                } else {
+                    wvert = list->vert;
+                    wcolor = list->color;
+                    wsec = list->secondary;
+                    wfog = list->fogcoord;
+                    wnorm = list->normal;
+                    wvert_s = list->vert_stride;
+                    wcolor_s = list->color_stride;
+                    wsec_s = list->secondary_stride;
+                    wfog_s = list->fogcoord_stride;
+                    wnorm_s = list->normal_stride;
+                    for (a = 0; a < MAX_TEX; a++) {
+                        wtex[a] = (a < wmaxtex) ? list->tex[a] : NULL;
+                        wtex_stride[a] = (a < wmaxtex) ? list->tex_stride[a] : 0;
+                    }
+                    if (from_polygon_mode && list->ind_lines && list->ind_line > 0) {
+                        wmode = GL_LINES;
+                        wind = list->ind_lines;
+                        wcount = list->ind_line;
+                    } else {
+                        wmode = list->mode;
+                        wind = list->indices;
+                        wcount = list->indices ? (int)list->ilen : (int)list->len;
+                    }
+                }
+                if (wvert && wcount >= 2)
+                    wide_drew = (gl4es_draw_wide_lines(
+                        wmode, wvert, wvert_s, wcolor, wcolor_s,
+                        wsec, wsec_s, wfog, wfog_s, wnorm, wnorm_s,
+                        wtex, wtex_stride, wmaxtex, wind, wcount,
+                        from_polygon_mode, list->instanceCount) == GL4ES_WIDE_HANDLED);
+            }
+        }
+        if (!wide_drew) {
         if(use_vbo_array==0) {
             if((glstate->render_mode == GL_SELECT) || (glstate->polygon_mode == GL_LINE) || (glstate->polygon_mode == GL_POINT))
                 use_vbo_array = 1;
             else
-                // evaluated, seems good to go !
                 use_vbo_array = list2VBO(list);
         }
+        if (use_line_arrays && list->line_arrays == line_arrays &&
+                !line_arrays->vbo_array)
+            line_arrays_to_vbo(line_arrays, list);
         save_vbo_t saved[NB_VA];
         if(use_vbo_array==2)
             listActiveVBO(list, saved);
-        if(list->use_vbo_array != use_vbo_array)
+        renderlist_t line_vbo_view;     // filled by line_arrays_vbo_view() when used
+        save_vbo_t line_saved[NB_VA];
+        int use_line_vbo = use_line_arrays && line_arrays->vbo_array;
+        if (use_line_vbo) {
+            line_arrays_vbo_view(&line_vbo_view, line_arrays, list->maxtex);
+            listActiveVBO(&line_vbo_view, line_saved);
+        }
+        if(!use_line_arrays && list->use_vbo_array != use_vbo_array)
             list->use_vbo_array = use_vbo_array;
         
         GLenum mode;
@@ -754,7 +1140,18 @@ void draw_renderlist(renderlist_t *list) {
 		if ((glstate->polygon_mode == GL_POINT) && (mode>=GL_TRIANGLES))
 			mode = GL_POINTS;
 
-        if (indices) {
+        if (use_line_arrays) {
+            gl4es_mvp_save_t zbias_saved;
+            int zbias = begin_polygon_line_zbias(1, &zbias_saved);
+            if(list->instanceCount==1)
+                gles_glDrawArrays(GL_LINES, 0, line_arrays->count);
+            else {
+                for (glstate->instanceID=0; glstate->instanceID<list->instanceCount; ++glstate->instanceID)
+                    gles_glDrawArrays(GL_LINES, 0, line_arrays->count);
+                glstate->instanceID = 0;
+            }
+            end_polygon_line_zbias(zbias, &zbias_saved);
+        } else if (indices) {
             if (glstate->render_mode == GL_SELECT) {
                 vertexattrib_t vtx = {0};
                 vtx.pointer = list->vert;
@@ -770,12 +1167,18 @@ void draw_renderlist(renderlist_t *list) {
                     int ilen = list->ilen;
                     if(!list->ind_lines) {
                         GLushort *ind_line = list->ind_lines = (GLushort*)malloc(sizeof(GLushort)*ilen*4+2);
-                        modeinit_t tmp; tmp.mode_init = list->mode_init; tmp.ilen=list->ilen;
-                        int k = fill_lineIndices(list->mode_inits?list->mode_inits:&tmp, list->mode_inits?list->mode_init_len:1, list->mode, indices, list->ind_lines);
+                        modeinit_t tmp; tmp.mode_init = list->mode_init; tmp.ilen=list->ilen; tmp.vlen=list->len;
+                        int ef_k = list->edgeflag ? build_lineIndices_edgeflag(list->mode_inits?list->mode_inits:&tmp, list->mode_inits?list->mode_init_len:1, list->len, list->edgeflag, list->ind_lines) : -1;
+                        int k = (ef_k >= 0) ? ef_k : fill_lineIndices(list->mode_inits?list->mode_inits:&tmp, list->mode_inits?list->mode_init_len:1, list->mode, indices, list->ind_lines);
                         list->ind_line = k;
                     }
                     bindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
-                    gles_glDrawElements(mode, list->ind_line, GL_UNSIGNED_SHORT, list->ind_lines);
+                    {
+                        gl4es_mvp_save_t zbias_saved;
+                        int zbias = begin_polygon_line_zbias(1, &zbias_saved);
+                        gles_glDrawElements(mode, list->ind_line, GL_UNSIGNED_SHORT, list->ind_lines);
+                        end_polygon_line_zbias(zbias, &zbias_saved);
+                    }
                     use_vbo_indices = 1;
                 } else {
                     int vbo_indices = 0;
@@ -817,12 +1220,18 @@ void draw_renderlist(renderlist_t *list) {
                 if ((glstate->polygon_mode == GL_LINE) && (list->mode_init>=GL_TRIANGLES)) {
                     if(!list->ind_lines) {
                         GLushort *ind_line = list->ind_lines = (GLushort*)malloc(sizeof(GLushort)*len*4+2);
-                        modeinit_t tmp; tmp.mode_init = list->mode_init; tmp.ilen=len;
-                        int k = fill_lineIndices(list->mode_inits?list->mode_inits:&tmp, list->mode_inits?list->mode_init_len:1, list->mode, NULL, list->ind_lines);
+                        modeinit_t tmp; tmp.mode_init = list->mode_init; tmp.ilen=len; tmp.vlen=list->len;
+                        int ef_k = list->edgeflag ? build_lineIndices_edgeflag(list->mode_inits?list->mode_inits:&tmp, list->mode_inits?list->mode_init_len:1, list->len, list->edgeflag, list->ind_lines) : -1;
+                        int k = (ef_k >= 0) ? ef_k : fill_lineIndices(list->mode_inits?list->mode_inits:&tmp, list->mode_inits?list->mode_init_len:1, list->mode, NULL, list->ind_lines);
                         list->ind_line = k;
                     }
                     bindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
-					gles_glDrawElements(mode, list->ind_line, GL_UNSIGNED_SHORT, list->ind_lines);
+                    {
+                        gl4es_mvp_save_t zbias_saved;
+                        int zbias = begin_polygon_line_zbias(1, &zbias_saved);
+                        gles_glDrawElements(mode, list->ind_line, GL_UNSIGNED_SHORT, list->ind_lines);
+                        end_polygon_line_zbias(zbias, &zbias_saved);
+                    }
                 } else {
                     if(list->instanceCount==1)
                         gles_glDrawArrays(mode, 0, len);
@@ -838,6 +1247,11 @@ void draw_renderlist(renderlist_t *list) {
             list->use_vbo_indices = use_vbo_indices;
         if(use_vbo_array==2)
             listInactiveVBO(list, saved);
+        if(use_line_vbo)
+            listInactiveVBO(&line_vbo_view, line_saved);
+        } /* !wide_drew */
+        if (use_line_arrays && line_arrays == &transient_line_arrays)
+            clear_line_arrays(&transient_line_arrays);
 
         #define TEXTURE(A) if (cur_tex!=A) {gl4es_glClientActiveTexture(A+GL_TEXTURE0); cur_tex=A;}
         if(hardext.esversion==1)
@@ -859,6 +1273,7 @@ void draw_renderlist(renderlist_t *list) {
             if(!list->use_glstate)   //TODO: avoid that malloc/free...
                 free(list->tex[stipple_tmu]);
             list->tex[stipple_tmu]=NULL;
+            list->maxtex = stipple_saved_maxtex;
             LOAD_GLES(glActiveTexture);
             if(glstate->gleshard->active!=stipple_tmu)
                 gl4es_glActiveTexture(GL_TEXTURE0+stipple_tmu);

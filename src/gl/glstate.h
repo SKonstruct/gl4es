@@ -66,11 +66,16 @@ struct glstate_s {
     int                 *shared_cnt;
     light_state_t       light;
     fog_t               fog;
+    GLenum              fog_hint;
     material_state_t    material;
     stencil_t           stencil;
     float               planes[MAX_CLIP_PLANES][4];
     pointsprite_t       pointsprite;
     linestipple_t       linestipple;
+    /* Current edge flag (glEdgeFlag).  CPU-only state: it is consumed
+     * when polygon-mode lines are generated (fill_lineIndices), never
+     * uploaded to GL.  Defaults to GL_TRUE. */
+    GLboolean           edgeflag;
     GLenum              shademodel;
     GLenum              alphafunc;
     GLfloat             alpharef;
@@ -82,6 +87,7 @@ struct glstate_s {
     fpe_cache_t         *fpe_cache;
     gleshard_t          *gleshard;          //shared
     glesblit_t          *blit;
+    glesaccum_t         *accum;             // accumulation-buffer emulation (accum.c)
     fbo_t               fbo;
     int                 fbowidth, fboheight;    // initial size (useful only on LIBGL_FB=1 or 2)
     depth_state_t       depth;
@@ -136,6 +142,8 @@ struct glstate_s {
     GLfloat             clear_color[4];
     GLfloat             line_width;
     GLenum              mipmap_hint;
+    GLfloat             polygon_offset_factor;  // glPolygonOffset, also for the
+    GLfloat             polygon_offset_units;   // polygon-mode line depth bias
 }; // glstate_t defined in oldprogram.h
 
 

@@ -100,12 +100,13 @@ void APIENTRY_GL4ES gl4es_glViewport(GLint x, GLint y, GLsizei width, GLsizei he
 		if (glstate->raster.bm_drawing)	bitmap_flush();
     	LOAD_GLES(glViewport);
 		gles_glViewport(x, y, width, height);
-    if (x >= 0 && y >= 0 && width >= 0 && height >= 0) {
+    if (width >= 0 && height >= 0) {
 		  glstate->raster.viewport.x = x;
 		  glstate->raster.viewport.y = y;
 		  glstate->raster.viewport.width = width;
 		  glstate->raster.viewport.height = height;
 		  glstate->raster.viewport_known = 1;
+		  gl4es_probe_line_width_and_depth();
     }
 #if !defined(NO_EGL) && !defined(NOX11)
 		if(!globals4es.usefbo && !globals4es.usefb && glstate->fbo.fbo_draw->id==0) {
@@ -145,7 +146,7 @@ void APIENTRY_GL4ES gl4es_glScissor(GLint x, GLint y, GLsizei width, GLsizei hei
     	LOAD_GLES(glScissor);
 		gles_glScissor(x, y, width, height);
 
-    if (x >= 0 && y >= 0 && width >= 0 && height >= 0) {
+    if (width >= 0 && height >= 0) {
 		  glstate->raster.scissor.x = x;
 		  glstate->raster.scissor.y = y;
 		  glstate->raster.scissor.width = width;
