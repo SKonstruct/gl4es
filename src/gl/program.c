@@ -11,6 +11,7 @@
 #endif
 #include "../glx/hardext.h"
 #include "debug.h"
+#include "logs.h"
 #include "fpe.h"
 #include "gl4es.h"
 #include "glstate.h"
@@ -862,6 +863,12 @@ void APIENTRY_GL4ES gl4es_glLinkProgram(GLuint program) {
             // should DBG the linker error?
             DBG(printf(" Link failled!\n");)
             glprogram->linked = 0;
+            if(globals4es.trace || globals4es.logshader) {
+                LOAD_GLES2(glGetProgramInfoLog);
+                char log[500] = "";
+                if(gles_glGetProgramInfoLog) gles_glGetProgramInfoLog(glprogram->id, sizeof(log), NULL, log);
+                LogPrintf("TRACE link-failed program %u: %s\n", glprogram->id, log);
+            }
             errorShim(err);
             return;
         }

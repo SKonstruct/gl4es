@@ -62,6 +62,7 @@ typedef struct _globals4es {
  int notexarray;
  int nodepthtex;
  int logshader;
+ int trace;               // LIBGL_TRACE: log GL errors with their call site, shader/FBO failures, stubs
  int shadernogles;
  int floattex;
  int glxrecycle;

@@ -380,6 +380,12 @@ void initialize_gl4es() {
       globals4es.silentstub = 0;
       SHUT_LOGD("Stub/non present functions are printed");
     }
+    env(LIBGL_TRACE, globals4es.trace, "GL errors, shader and FBO failures and stubs are logged with their call site");
+    if(globals4es.trace) {
+      globals4es.silentstub = 0;
+      globals4es.logshader = 1;
+      LogPrintf("TRACE on: GL errors, shader/FBO failures and stubs are logged\n");
+    }
 
     env(LIBGL_VABGRA, globals4es.vabgra, "Export GL_ARB_vertex_array_bgra extension");
 

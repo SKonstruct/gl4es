@@ -244,6 +244,8 @@ GLenum APIENTRY_GL4ES gl4es_glCheckFramebufferStatus(GLenum target) {
         result = gles_glCheckFramebufferStatus(rtarget);
      }
     DBG(printf("glCheckFramebufferStatus(0x%04X)=0x%04X\n", target, result);)
+    if(globals4es.trace && result != GL_FRAMEBUFFER_COMPLETE)
+        gl4es_trace_event("fbo-incomplete", __func__, __LINE__, result, PrintEnum(result));
     return result;
 }
 

@@ -10,6 +10,7 @@
 #include "wrap/gles.h"
 #include "gles.h"
 #include "glstate.h"
+#include "init.h"
 
 packed_call_t* APIENTRY_GL4ES glCopyPackedCall(const packed_call_t *packed);
 
@@ -101,13 +102,19 @@ void fpe_Dispose(glstate_t *glstate);    // defined in fpe.c
 // glGetError() return last error, but that error is not reset until read
 // So if 2 operations generate an error, 
 //  the 2nd error is lost if glGetError has not been called after 1st op
-static inline void errorGL() {	// next glGetError will be from GL 
+void gl4es_trace_gles(const char *func, int line);
+void gl4es_trace_shim(const char *func, int line, GLenum err);
+#define errorGL() errorGLAt(__func__, __LINE__)
+#define errorShim(e) errorShimAt((e), __func__, __LINE__)
+static inline void errorGLAt(const char *func, int line) {	// next glGetError will be from GL 
+    if(globals4es.trace) gl4es_trace_gles(func, line);
     if(glstate->type_error && glstate->shim_error==GL_NO_ERROR)
 	    glstate->type_error = 0;
     else if(glstate->type_error==2)
         glstate->type_error = 1;    // will need to read glGetError...
 }
-static inline void errorShim(GLenum error) {	// next glGetError will be "error" from gl4es
+static inline void errorShimAt(GLenum error, const char *func, int line) {	// next glGetError will be "error" from gl4es
+    if(globals4es.trace) gl4es_trace_shim(func, line, error);
     if(glstate->type_error && glstate->shim_error==GL_NO_ERROR)
 	    glstate->type_error = 1;
     if(glstate->shim_error == GL_NO_ERROR)

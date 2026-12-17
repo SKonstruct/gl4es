@@ -428,3 +428,35 @@ void CheckGLError(int fwd) {
             errorShim(err);
     }
 }
+#define TRACE_SLOTS 256
+static struct { const char *kind, *func; int line; unsigned code; unsigned long count; } trace_seen[TRACE_SLOTS];
+
+void gl4es_trace_event(const char *kind, const char *func, int line, unsigned code, const char *detail) {
+    unsigned h = ((unsigned)line * 2654435761u) ^ code ^ (unsigned)(size_t)func;
+    for(unsigned i = 0; i < TRACE_SLOTS; i++) {
+        unsigned k = (h + i) % TRACE_SLOTS;
+        if(!trace_seen[k].func) {
+            trace_seen[k].kind = kind; trace_seen[k].func = func; trace_seen[k].line = line; trace_seen[k].code = code;
+        } else if(trace_seen[k].func != func || trace_seen[k].line != line || trace_seen[k].code != code || trace_seen[k].kind != kind)
+            continue;
+        unsigned long n = ++trace_seen[k].count;
+        if(n == 1 || n == 10 || n == 100 || n == 1000 || n == 10000 || n == 100000)
+            LogPrintf("TRACE %s %s:%d 0x%04X %s%s(x%lu)\n", kind, func, line, code, detail ? detail : "", detail ? " " : "", n);
+        return;
+    }
+}
+
+void gl4es_trace_shim(const char *func, int line, GLenum err) {
+    if(err == GL_NO_ERROR) return;
+    gl4es_trace_event("error", func, line, err, PrintEnum(err));
+}
+
+// Called after a GLES call: reads the driver's error, logs it and keeps it for the game's own glGetError. An error left by an
+// earlier call that was not checked is blamed on the next checked call, so read the site as "at or just before".
+void gl4es_trace_gles(const char *func, int line) {
+    LOAD_GLES(glGetError);
+    GLenum err = gles_glGetError();
+    if(err == GL_NO_ERROR) return;
+    gl4es_trace_event("gles-error", func, line, err, PrintEnum(err));
+    if(glstate->shim_error == GL_NO_ERROR) glstate->shim_error = err;
+}

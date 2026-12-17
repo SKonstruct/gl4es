@@ -295,6 +295,8 @@ void APIENTRY_GL4ES gl4es_glTexParameterfv(GLenum target, GLenum pname, const GL
         PUSH_IF_COMPILING(glTexParameterfv);
     }
     noerrorShim();
+    if(globals4es.trace && (pname==GL_TEXTURE_COMPARE_MODE || pname==GL_TEXTURE_COMPARE_FUNC))
+        gl4es_trace_event("shadow-compare", __func__, __LINE__, (unsigned)params[0], PrintEnum(pname));
     const GLint itarget = what_target(target);
     const GLuint rtarget = map_tex_target(target);
     gltexture_t *texture = glstate->texture.bound[glstate->texture.active][itarget];
