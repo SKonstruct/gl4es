@@ -791,6 +791,45 @@ void APIENTRY_GL4ES gl4es_glProgramBinary(GLuint program, GLenum binaryFormat, c
 }
 
 
+// Reads the identifier at *pp (after blanks) into out; false if there is none.
+static int attrib_token(const char **pp, char *out, size_t cap) {
+    const char *q = *pp;
+    while (*q==' ' || *q=='\t' || *q=='\r' || *q=='\n') ++q;
+    const char *w = q;
+    while ((*q>='a'&&*q<='z') || (*q>='A'&&*q<='Z') || (*q>='0'&&*q<='9') || *q=='_') ++q;
+    size_t len = q - w;
+    if (!len || len >= cap) return 0;
+    memcpy(out, w, len);
+    out[len] = 0;
+    *pp = q;
+    return 1;
+}
+
+// A shader's own attributes (skin weights, tangents) are given slots no built-in array uses. Left to the driver they
+// land on 3 and 4, which gl4es also uses for the colour arrays, so a mesh with vertex colours overwrote its bone weights.
+static void bind_user_attribs(program_t *glprogram, char (*appbound)[64], int nappbound) {
+    if (hardext.maxvattrib <= 8 || !glprogram->last_vert || !glprogram->last_vert->converted) return;
+    static const int slots[] = {6, 7, 1};
+    int used = 0;
+    const char *src = glprogram->last_vert->converted;
+    const char *p = src;
+    while (used < 3 && (p = strstr(p, "attribute ")) != NULL) {
+        int stmt = (p == src) || p[-1]=='\n' || p[-1]==';' || p[-1]=='}' || p[-1]==' ' || p[-1]=='\t';
+        p += 10;
+        if (!stmt) continue;
+        char type[32], name[64];
+        const char *q = p;
+        if (!attrib_token(&q, type, sizeof type)) continue;
+        if (!strcmp(type,"lowp") || !strcmp(type,"mediump") || !strcmp(type,"highp"))
+            if (!attrib_token(&q, type, sizeof type)) continue;
+        if (!attrib_token(&q, name, sizeof name)) continue;
+        if (!strncmp(name,"_gl4es_",7) || !strncmp(name,"gl_",3)) continue;
+        int bound = 0;
+        for (int b = 0; b < nappbound; b++) if (!strcmp(appbound[b], name)) bound = 1;
+        if (!bound) gl4es_glBindAttribLocation(glprogram->id, slots[used++], name);
+    }
+}
+
 void APIENTRY_GL4ES gl4es_glLinkProgram(GLuint program) {
     check_program_thread("glLinkProgram");
     DBG(printf("glLinkProgram(%d)\n", program);)
@@ -798,6 +837,14 @@ void APIENTRY_GL4ES gl4es_glLinkProgram(GLuint program) {
     CHECK_PROGRAM(void, program)
     noerrorShim();
 
+    // The app's own glBindAttribLocation names survive in the driver; the cache is rebuilt from it below.
+    char appbound[8][64];
+    int nappbound = 0;
+    if (glprogram->attribloc) {
+        attribloc_t *m;
+        kh_foreach_value(glprogram->attribloc, m,
+            if (m->real_index == -1 && m->name && nappbound < 8) { strncpy(appbound[nappbound], m->name, 63); appbound[nappbound++][63] = 0; })
+    }
     clear_program(glprogram);
 
     // check if attached shaders are compatible in term of varying...
@@ -846,6 +893,7 @@ void APIENTRY_GL4ES gl4es_glLinkProgram(GLuint program) {
             if(attribute)
                 gl4es_glBindAttribLocation(glprogram->id, i, attribute);
         }
+    bind_user_attribs(glprogram, appbound, nappbound);
     // ok, continue with linking
     LOAD_GLES2(glLinkProgram);
     if(gles_glLinkProgram) {

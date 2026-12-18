@@ -494,9 +494,9 @@ program_t* APIENTRY_GL4ES fpe_CustomShader(program_t* glprogram, fpe_state_t* st
         // re-run the BindAttribLocation if any
         {
             attribloc_t *al;
-            LOAD_GLES2(glBindAttribLocation);   // using real one to avoid overwriting of attribloc...
+            // recorded on the new program, so its link keeps the app's slots (bind_user_attribs)
             kh_foreach_value(glprogram->attribloc, al,
-                gles_glBindAttribLocation(fpe->prog, al->index, al->name);
+                gl4es_glBindAttribLocation(fpe->prog, al->index, al->name);
             );
         }
         gl4es_glLinkProgram(fpe->prog);
@@ -571,9 +571,9 @@ program_t* APIENTRY_GL4ES fpe_CustomShader_DefaultVertex(program_t* glprogram, f
         // re-run the BindAttribLocation if any
         {
             attribloc_t *al;
-            LOAD_GLES2(glBindAttribLocation);   // using real one to avoid overwriting of attribloc...
+            // recorded on the new program, so its link keeps the app's slots (bind_user_attribs)
             kh_foreach_value(glprogram->attribloc, al,
-                gles_glBindAttribLocation(fpe->prog, al->index, al->name);
+                gl4es_glBindAttribLocation(fpe->prog, al->index, al->name);
             );
         }
         gl4es_glLinkProgram(fpe->prog);
@@ -1307,7 +1307,7 @@ void realize_glenv(int ispoint, int first, int count, GLenum type, const void* i
                     tmp[2]+=1.f;
                     vector4_normalize(tmp);
                 }
-                GoUniformfv(glprogram, glprogram->builtin_lights[i].halfVector, 1, 1, tmp);
+                GoUniformfv(glprogram, glprogram->builtin_lights[i].halfVector, 4, 1, tmp);
                }
                GoUniformfv(glprogram, glprogram->builtin_lights[i].spotDirection, 3, 1, glstate->light.lights[i].spotDirection);
                GoUniformfv(glprogram, glprogram->builtin_lights[i].spotExponent, 1, 1, &glstate->light.lights[i].spotExponent);
