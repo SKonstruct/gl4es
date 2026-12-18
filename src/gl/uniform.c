@@ -733,7 +733,10 @@ void GoUniformMatrix4fv(program_t *glprogram, GLint location, GLsizei count, GLb
     memcpy((char*)glprogram->cache.cache + m->cache_offs, v, rsize);
     LOAD_GLES2(glUniformMatrix4fv);
     if (gles_glUniformMatrix4fv) {
-        gles_glUniformMatrix4fv(m->id, count, GL_FALSE, v);
+        if(m->arrsize>1) // some drivers drop uploads to elements of an array uniform past the first, so the whole array goes through its base location
+            gles_glUniformMatrix4fv(m->id-m->elem, m->arrsize, GL_FALSE, (const GLfloat*)((char*)glprogram->cache.cache + m->cache_offs - m->elem*uniformsize(GL_FLOAT_MAT4)));
+        else
+            gles_glUniformMatrix4fv(m->id, count, GL_FALSE, v);
         errorGL();
     } else {
         //printf("No GLES2 function\n");

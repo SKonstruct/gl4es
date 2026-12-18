@@ -638,6 +638,8 @@ static void fill_program(program_t *glprogram)
                         gluniform->name = strdup(name);
                     gluniform->id = id;
                     gluniform->internal_id = i;
+                    gluniform->elem = j;
+                    gluniform->arrsize = size;
                     gluniform->size = size-j;
                     gluniform->type = type;
                     gluniform->cache_offs = uniform_cache+j*uniformsize(type);

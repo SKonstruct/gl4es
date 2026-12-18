@@ -113,6 +113,8 @@ typedef struct {
     int             cache_size; // this is GLsizeof(type)*size
     uintptr_t       parent_offs;    // in case the uniform is from a fpe custom program
     int             parent_size;    // 0 means not found in parent... like for builtin
+    int             elem;       // index of this element in its array uniform
+    int             arrsize;    // element count of the array uniform (1 for a plain uniform)
 } uniform_t;
 
 KHASH_MAP_DECLARE_INT(uniformlist, uniform_t *);
