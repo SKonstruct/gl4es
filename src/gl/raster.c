@@ -79,7 +79,39 @@ void APIENTRY_GL4ES gl4es_glWindowPos3f(GLfloat x, GLfloat y, GLfloat z) {
     }
 }
 
+/* The editors (Silverweave) draw their 3D view into a Swing canvas that is only a rectangle of the one Android surface:
+   the host tells where it is (surface pixels, y from the bottom) and how big the canvas believes it is, and the game's
+   viewport and scissor on the window land inside it. Off (zeros) for everyone else. */
+static struct { int on, x, y, w, h, cw, ch, pending, vp_set, sc_set; GLint vp[4], sc[4]; } canvas_rect;
+
+void gl4es_skgfx_set_canvas_rect(int x, int y, int w, int h, int cw, int ch) {
+	canvas_rect.on = w > 0 && h > 0 && cw > 0 && ch > 0;
+	canvas_rect.x = x; canvas_rect.y = y; canvas_rect.w = w; canvas_rect.h = h;
+	canvas_rect.cw = cw; canvas_rect.ch = ch;
+	canvas_rect.pending = 1;
+}
+
+/* The game sets its viewport once, so a rectangle that arrives or moves afterwards is applied by replaying the last one it set. */
+void gl4es_skgfx_canvas_sync(void) {
+	if(!canvas_rect.pending || glstate->fbo.current_fb->id != 0) return;
+	canvas_rect.pending = 0;
+	if(canvas_rect.vp_set) gl4es_glViewport(canvas_rect.vp[0], canvas_rect.vp[1], canvas_rect.vp[2], canvas_rect.vp[3]);
+	if(canvas_rect.sc_set) gl4es_glScissor(canvas_rect.sc[0], canvas_rect.sc[1], canvas_rect.sc[2], canvas_rect.sc[3]);
+}
+
+static void canvas_map(GLint *x, GLint *y, GLsizei *width, GLsizei *height) {
+	*x = canvas_rect.x + (GLint)((long long)*x * canvas_rect.w / canvas_rect.cw);
+	*y = canvas_rect.y + (GLint)((long long)*y * canvas_rect.h / canvas_rect.ch);
+	*width = (GLsizei)((long long)*width * canvas_rect.w / canvas_rect.cw);
+	*height = (GLsizei)((long long)*height * canvas_rect.h / canvas_rect.ch);
+}
+
 void APIENTRY_GL4ES gl4es_glViewport(GLint x, GLint y, GLsizei width, GLsizei height) {
+	if(glstate->fbo.current_fb->id == 0) {
+		canvas_rect.vp[0] = x; canvas_rect.vp[1] = y; canvas_rect.vp[2] = width; canvas_rect.vp[3] = height; canvas_rect.vp_set = 1;
+	}
+	if(canvas_rect.on && glstate->fbo.current_fb->id == 0)
+		canvas_map(&x, &y, &width, &height);
 	if(gl4es_skgfx_hooks.viewport)
 		gl4es_skgfx_hooks.viewport(glstate->fbo.current_fb->id == 0, &x, &y, &width, &height);
 	if (glstate->fbo.current_fb->id != 0) {
@@ -121,6 +153,11 @@ void APIENTRY_GL4ES gl4es_glViewport(GLint x, GLint y, GLsizei width, GLsizei he
 }
 
 void APIENTRY_GL4ES gl4es_glScissor(GLint x, GLint y, GLsizei width, GLsizei height) {
+	if(glstate->fbo.current_fb->id == 0) {
+		canvas_rect.sc[0] = x; canvas_rect.sc[1] = y; canvas_rect.sc[2] = width; canvas_rect.sc[3] = height; canvas_rect.sc_set = 1;
+	}
+	if(canvas_rect.on && glstate->fbo.current_fb->id == 0)
+		canvas_map(&x, &y, &width, &height);
 	if(gl4es_skgfx_hooks.scissor)
 		gl4es_skgfx_hooks.scissor(glstate->fbo.current_fb->id == 0, &x, &y, &width, &height);
 	if (glstate->fbo.current_fb->id != 0) {

@@ -17,6 +17,10 @@ typedef struct {
 EXPORT extern gl4es_skgfx_hooks_t gl4es_skgfx_hooks;
 /* Makes glBindFramebuffer(0) land on `fbo` (0 = the window), and rebinds if the game is on it. */
 EXPORT void gl4es_skgfx_set_main_framebuffer(GLuint fbo);
+/* The editors' canvas: the game's default-framebuffer viewport and scissor are mapped into the surface rectangle (x, y, w, h;
+   y from the bottom) for a canvas of cw x ch. w or h of 0 turns it off. */
+EXPORT void gl4es_skgfx_set_canvas_rect(int x, int y, int w, int h, int cw, int ch);
+void gl4es_skgfx_canvas_sync(void);
 
 void APIENTRY_GL4ES gl4es_glGenerateMipmap(GLenum target);
 void APIENTRY_GL4ES gl4es_glGenFramebuffers(GLsizei n, GLuint *ids);

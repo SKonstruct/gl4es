@@ -1194,6 +1194,7 @@ AliasExport(void,glColorMask,,(GLboolean red, GLboolean green, GLboolean blue, G
 
 void APIENTRY_GL4ES gl4es_glClear(GLbitfield mask) {
     PUSH_IF_COMPILING(glClear);
+    gl4es_skgfx_canvas_sync();
 
     if(mask & GL_ACCUM_BUFFER_BIT)
         gl4es_accum_clear();
