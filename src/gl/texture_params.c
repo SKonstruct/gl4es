@@ -933,7 +933,9 @@ void realize_textures(int drawing) {
             else
                 tex->mipmap_need = (is_mipmap_needed(&tex->sampler) && (hardext.esversion!=1) && !tex->npot)?1:0;
             if(tex->mipmap_need && !tex->mipmap_done) {
-                if(!tex->mipmap_auto) {
+                // A texture nothing was ever uploaded to (no size, no internal format) makes glGenerateMipmap an
+                // INVALID_OPERATION on strict drivers, and there is nothing to filter: skip the call, keep the state as before.
+                if(!tex->mipmap_auto && (tex->width || tex->height || tex->internalformat)) {
                     // should check if glGenerateMipmap exist, and fall back to no mipmap if not
                     LOAD_GLES2_OR_OES(glGenerateMipmap);
                     gles_glGenerateMipmap(GL_TEXTURE_2D);
