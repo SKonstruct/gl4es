@@ -64,36 +64,37 @@ jobs:
       - name: Build
         run: cmake --build build --parallel "$(nproc)"
 
+  # One job for both variants: GitHub is often short of Macs.
   ios:
-    name: iOS (draw debugger ${{ matrix.draw_debug }})
+    name: iOS
     runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        draw_debug: ["OFF", "ON"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Configure
+      - name: Build without and with the draw debugger
         run: |
-          cmake -S . -B build \
-            -DCMAKE_CROSSCOMPILING=true \
-            -DCMAKE_SYSTEM_NAME=Darwin \
-            -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
-            -DCMAKE_OSX_SYSROOT="$(xcrun --sdk iphoneos --show-sdk-path)" \
-            -DCMAKE_OSX_ARCHITECTURES=arm64 \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_FLAGS=-fstack-protector-strong \
-            -DNOX11=ON \
-            -DNOEGL=ON \
-            -DDEFAULT_ES=2 \
-            -DSTATICLIB=OFF \
-            -DNO_INIT_CONSTRUCTOR=ON \
-            -DGBM=OFF \
-            -DDRAW_DEBUG=${{ matrix.draw_debug }}
-
-      - name: Build
-        run: cmake --build build --parallel "$(sysctl -n hw.logicalcpu)"
+          for draw_debug in OFF ON; do
+            echo "::group::Draw debugger $draw_debug"
+            cmake -S . -B "build/$draw_debug" \
+              -DCMAKE_CROSSCOMPILING=true \
+              -DCMAKE_SYSTEM_NAME=Darwin \
+              -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+              -DCMAKE_OSX_SYSROOT="$(xcrun --sdk iphoneos --show-sdk-path)" \
+              -DCMAKE_OSX_ARCHITECTURES=arm64 \
+              -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_C_FLAGS=-fstack-protector-strong \
+              -DNOX11=ON \
+              -DNOEGL=ON \
+              -DDEFAULT_ES=2 \
+              -DSTATICLIB=OFF \
+              -DNO_INIT_CONSTRUCTOR=ON \
+              -DGBM=OFF \
+              -DDRAW_DEBUG="$draw_debug"
+            # Both build trees link to lib/libGL.dylib: a leftover from the other one would count as up to date.
+            rm -f lib/libGL.dylib
+            cmake --build "build/$draw_debug" --parallel "$(sysctl -n hw.logicalcpu)"
+            echo "::endgroup::"
+          done
