@@ -1,3 +1,6 @@
+#include <stdint.h>
+#include <string.h>
+
 #include "uniform.h"
 
 #include "../glx/hardext.h"
@@ -160,6 +163,109 @@ void APIENTRY_GL4ES gl4es_glGetUniformiv(GLuint program, GLint location, GLint *
     errorShim(GL_INVALID_VALUE);
 }
 
+static inline uniform_t *find_uniform(program_t *glprogram, GLint location)
+{
+    if((GLuint)location < (GLuint)glprogram->uniform_nloc)
+        return glprogram->uniform_loc[location];
+    khint_t k = kh_get(uniformlist, glprogram->uniform, location);
+    return (k==kh_end(glprogram->uniform)) ? NULL : kh_value(glprogram->uniform, k);
+}
+
+// The value in the cache changed: have flushUniforms send it. An app that sets an array one element at a time
+// (bone matrices) then costs one upload per draw, and a program that is not drawn with costs none
+static inline void mark_uniform(program_t *glprogram, uniform_t *m, int count)
+{
+    if(!m->builtin)
+        ++glprogram->uniform_gen;
+    m = m->base;
+    if(!m->dirty) {
+        if(glprogram->uniform_ndirty == glprogram->uniform_capdirty) {
+            int cap = glprogram->uniform_capdirty + 32;
+            uniform_t **list = (uniform_t**)realloc(glprogram->uniform_dirty, cap*sizeof(uniform_t*));
+            if(!list) return;
+            glprogram->uniform_dirty = list;
+            glprogram->uniform_capdirty = cap;
+        }
+        glprogram->uniform_dirty[glprogram->uniform_ndirty++] = m;
+    }
+    if(m->dirty < count)
+        m->dirty = count;
+}
+
+// memcmp()==0 for n 32bits words, without the call for the usual small sizes
+static inline int same_words(const void *a, const void *b, int n)
+{
+    if(n>16)
+        return memcmp(a, b, n*4)==0;
+    const char *pa = (const char*)a, *pb = (const char*)b;
+    for (; n>=2; n-=2, pa+=8, pb+=8) {
+        uint64_t x, y;
+        memcpy(&x, pa, 8);
+        memcpy(&y, pb, 8);
+        if(x!=y) return 0;
+    }
+    if(n) {
+        uint32_t x, y;
+        memcpy(&x, pa, 4);
+        memcpy(&y, pb, 4);
+        if(x!=y) return 0;
+    }
+    return 1;
+}
+
+void SetUniformValue(program_t *glprogram, uniform_t *m, const void *value, int n)
+{
+    void *cache = (char*)glprogram->cache.cache + m->cache_offs;
+    if(same_words(cache, value, n))
+        return;
+    memcpy(cache, value, n*sizeof(GLfloat));
+    mark_uniform(glprogram, m, 1);
+}
+
+void flushUniforms(program_t *glprogram)
+{
+    LOAD_GLES2(glUniform1fv);
+    LOAD_GLES2(glUniform2fv);
+    LOAD_GLES2(glUniform3fv);
+    LOAD_GLES2(glUniform4fv);
+    LOAD_GLES2(glUniform1iv);
+    LOAD_GLES2(glUniform2iv);
+    LOAD_GLES2(glUniform3iv);
+    LOAD_GLES2(glUniform4iv);
+    LOAD_GLES2(glUniformMatrix2fv);
+    LOAD_GLES2(glUniformMatrix3fv);
+    LOAD_GLES2(glUniformMatrix4fv);
+    for (int i=0; i<glprogram->uniform_ndirty; ++i) {
+        uniform_t *m = glprogram->uniform_dirty[i];
+        const int count = m->dirty;
+        const char *value = (char*)glprogram->cache.cache + m->cache_offs;
+        m->dirty = 0;
+        switch(m->type) {
+            case GL_FLOAT: gles_glUniform1fv(m->id, count, (const GLfloat*)value); break;
+            case GL_FLOAT_VEC2: gles_glUniform2fv(m->id, count, (const GLfloat*)value); break;
+            case GL_FLOAT_VEC3: gles_glUniform3fv(m->id, count, (const GLfloat*)value); break;
+            case GL_FLOAT_VEC4: gles_glUniform4fv(m->id, count, (const GLfloat*)value); break;
+            case GL_FLOAT_MAT2: gles_glUniformMatrix2fv(m->id, count, GL_FALSE, (const GLfloat*)value); break;
+            case GL_FLOAT_MAT3: gles_glUniformMatrix3fv(m->id, count, GL_FALSE, (const GLfloat*)value); break;
+            case GL_FLOAT_MAT4:
+                if(m->arrsize>1) // some drivers drop uploads to elements of an array uniform past the first, so the whole array goes through its base location
+                    gles_glUniformMatrix4fv(m->id-m->elem, m->arrsize, GL_FALSE, (const GLfloat*)(value - m->elem*uniformsize(GL_FLOAT_MAT4)));
+                else
+                    gles_glUniformMatrix4fv(m->id, count, GL_FALSE, (const GLfloat*)value);
+                break;
+            default:
+                switch(n_uniform(m->type)) {
+                    case 1: gles_glUniform1iv(m->id, count, (const GLint*)value); break;
+                    case 2: gles_glUniform2iv(m->id, count, (const GLint*)value); break;
+                    case 3: gles_glUniform3iv(m->id, count, (const GLint*)value); break;
+                    case 4: gles_glUniform4iv(m->id, count, (const GLint*)value); break;
+                }
+        }
+    }
+    glprogram->uniform_ndirty = 0;
+    errorGL();
+}
+
 void GoUniformfv(program_t *glprogram, GLint location, int size, int count, const GLfloat *value)
 {
     DBG(printf("GoUniformfv(%p[%d], %d, %d, %d, %p) =>(%f...)\n", glprogram, glprogram->id, location, size, count, value, value[0]);)
@@ -172,40 +278,26 @@ void GoUniformfv(program_t *glprogram, GLint location, int size, int count, cons
         return;
     }
 
-    khint_t k;
-    uniform_t *m;
-    k = kh_get(uniformlist, glprogram->uniform, location);
-    if (k==kh_end(glprogram->uniform)) {
+    uniform_t *m = find_uniform(glprogram, location);
+    if (!m) {
         errorShim(GL_INVALID_OPERATION);
         return;
     }
-    m = kh_value(glprogram->uniform, k);
+    if(m->arrsize>1 && count>m->size) count = m->size;   // what lies past the active array is ignored
     if(size != n_uniform(m->type) || !is_uniform_float(m->type) || count>m->size) {
         errorShim(GL_INVALID_OPERATION);
         return;
     }
     // ok, check the value in the cache
     int rsize = sizeof(GLfloat)*size*count;
-    if (memcmp((char*)glprogram->cache.cache + m->cache_offs, value, rsize)==0) {
+    if (same_words((char*)glprogram->cache.cache + m->cache_offs, value, rsize/4)) {
         noerrorShim();
         return; // nothing to do, same value already there
     }
     // update uniform
     memcpy((char*)glprogram->cache.cache + m->cache_offs, value, rsize);
-    LOAD_GLES2(glUniform1fv);
-    LOAD_GLES2(glUniform2fv);
-    LOAD_GLES2(glUniform3fv);
-    LOAD_GLES2(glUniform4fv);
-    if(gles_glUniform1fv) {
-        switch (size) {
-            case 1: gles_glUniform1fv(m->id, count, value); break;
-            case 2: gles_glUniform2fv(m->id, count, value); break;
-            case 3: gles_glUniform3fv(m->id, count, value); break;
-            case 4: gles_glUniform4fv(m->id, count, value); break;
-        }
-        errorGL();
-    } else
-        errorShim(GL_INVALID_OPERATION);    // no GLLS hardware
+    mark_uniform(glprogram, m, count);
+    noerrorShim();
 }
 void GoUniformiv(program_t *glprogram, GLint location, int size, int count, const GLint *value)
 {
@@ -219,41 +311,27 @@ void GoUniformiv(program_t *glprogram, GLint location, int size, int count, cons
         return;
     }
 
-    khint_t k;
-    uniform_t *m;
-    k = kh_get(uniformlist, glprogram->uniform, location);
-    if (k==kh_end(glprogram->uniform)) {
+    uniform_t *m = find_uniform(glprogram, location);
+    if (!m) {
         errorShim(GL_INVALID_OPERATION);
         return;
     }
-    m = kh_value(glprogram->uniform, k);
+    if(m->arrsize>1 && count>m->size) count = m->size;   // what lies past the active array is ignored
     if(size != n_uniform(m->type) || !is_uniform_int(m->type)  || count>m->size) {
         errorShim(GL_INVALID_OPERATION);
         return;
     }
     // ok, check the value in the cache
     int rsize = sizeof(GLint)*size*count;
-    if (memcmp((char*)glprogram->cache.cache + m->cache_offs, value, rsize)==0) {
+    if (same_words((char*)glprogram->cache.cache + m->cache_offs, value, rsize/4)) {
         noerrorShim();
         return; // nothing to do, same value already there
     }
     DBG(printf("Uniform updated, cache=%p(%d/%d), offset=%p, size=%d\n", glprogram->cache.cache, glprogram->cache.size, glprogram->cache.cap, (void*)m->cache_offs, rsize);)
     // update uniform
     memcpy((char*)glprogram->cache.cache + m->cache_offs, value, rsize);
-    LOAD_GLES2(glUniform1iv);
-    LOAD_GLES2(glUniform2iv);
-    LOAD_GLES2(glUniform3iv);
-    LOAD_GLES2(glUniform4iv);
-    if(gles_glUniform1iv) {
-        switch (size) {
-            case 1: gles_glUniform1iv(m->id, count, value); break;
-            case 2: gles_glUniform2iv(m->id, count, value); break;
-            case 3: gles_glUniform3iv(m->id, count, value); break;
-            case 4: gles_glUniform4iv(m->id, count, value); break;
-        }
-        errorGL();
-    } else
-        errorShim(GL_INVALID_OPERATION);    // no GLLS hardware
+    mark_uniform(glprogram, m, count);
+    noerrorShim();
 }
 
 void APIENTRY_GL4ES gl4es_glUniform1f(GLint location, GLfloat v0) {
@@ -261,7 +339,6 @@ void APIENTRY_GL4ES gl4es_glUniform1f(GLint location, GLfloat v0) {
     PUSH_IF_COMPILING(glUniform1f);
     GLuint program = glstate->glsl->program; 
     CHECK_PROGRAM(void, program);
-    APPLY_PROGRAM(program, glprogram);
     GoUniformfv(glprogram, location, 1, 1, &v0);
 }
 void APIENTRY_GL4ES gl4es_glUniform2f(GLint location, GLfloat v0, GLfloat v1) {
@@ -270,7 +347,6 @@ void APIENTRY_GL4ES gl4es_glUniform2f(GLint location, GLfloat v0, GLfloat v1) {
     GLfloat fl[2] = {v0, v1};
     GLuint program = glstate->glsl->program; 
     CHECK_PROGRAM(void, program);
-    APPLY_PROGRAM(program, glprogram);
     GoUniformfv(glprogram, location, 2, 1, fl);
 }
 void APIENTRY_GL4ES gl4es_glUniform3f(GLint location, GLfloat v0, GLfloat v1, GLfloat v2) {
@@ -279,7 +355,6 @@ void APIENTRY_GL4ES gl4es_glUniform3f(GLint location, GLfloat v0, GLfloat v1, GL
     GLfloat fl[3] = {v0, v1, v2};
     GLuint program = glstate->glsl->program; 
     CHECK_PROGRAM(void, program);
-    APPLY_PROGRAM(program, glprogram);
     GoUniformfv(glprogram, location, 3, 1, fl);
 }
 void APIENTRY_GL4ES gl4es_glUniform4f(GLint location, GLfloat v0, GLfloat v1, GLfloat v2, GLfloat v3) {
@@ -288,7 +363,6 @@ void APIENTRY_GL4ES gl4es_glUniform4f(GLint location, GLfloat v0, GLfloat v1, GL
     GLfloat fl[4] = {v0, v1, v2, v3};
     GLuint program = glstate->glsl->program; 
     CHECK_PROGRAM(void, program);
-    APPLY_PROGRAM(program, glprogram);
     GoUniformfv(glprogram, location, 4, 1, fl);
 }
 void APIENTRY_GL4ES gl4es_glUniform1i(GLint location, GLint v0) {
@@ -296,7 +370,6 @@ void APIENTRY_GL4ES gl4es_glUniform1i(GLint location, GLint v0) {
     PUSH_IF_COMPILING(glUniform1i);
     GLuint program = glstate->glsl->program;
     CHECK_PROGRAM(void, program);
-    APPLY_PROGRAM(program, glprogram);
     GoUniformiv(glprogram, location, 1, 1, &v0);
 }
 void APIENTRY_GL4ES gl4es_glUniform2i(GLint location, GLint v0, GLint v1) {
@@ -305,7 +378,6 @@ void APIENTRY_GL4ES gl4es_glUniform2i(GLint location, GLint v0, GLint v1) {
     GLint fl[2] = {v0, v1};
     GLuint program = glstate->glsl->program;
     CHECK_PROGRAM(void, program);
-    APPLY_PROGRAM(program, glprogram);
     GoUniformiv(glprogram, location, 2, 1, fl);
 }
 void APIENTRY_GL4ES gl4es_glUniform3i(GLint location, GLint v0, GLint v1, GLint v2) {
@@ -314,7 +386,6 @@ void APIENTRY_GL4ES gl4es_glUniform3i(GLint location, GLint v0, GLint v1, GLint 
     GLint fl[3] = {v0, v1, v2};
     GLuint program = glstate->glsl->program;
     CHECK_PROGRAM(void, program);
-    APPLY_PROGRAM(program, glprogram);
     GoUniformiv(glprogram, location, 3, 1, fl);
 }
 void APIENTRY_GL4ES gl4es_glUniform4i(GLint location, GLint v0, GLint v1, GLint v2, GLint v3) {
@@ -323,7 +394,6 @@ void APIENTRY_GL4ES gl4es_glUniform4i(GLint location, GLint v0, GLint v1, GLint 
     GLint fl[4] = {v0, v1, v2, v3};
     GLuint program = glstate->glsl->program;
     CHECK_PROGRAM(void, program);
-    APPLY_PROGRAM(program, glprogram);
     GoUniformiv(glprogram, location, 4, 1, fl);
 }
 //TODO: the "v" variant and matrix variant cannot be pushed simply...
@@ -332,7 +402,6 @@ void APIENTRY_GL4ES gl4es_glUniform1fv(GLint location, GLsizei count, const GLfl
     PUSH_IF_COMPILING(glUniform1fv);
     GLuint program = glstate->glsl->program; 
     CHECK_PROGRAM(void, program);
-    APPLY_PROGRAM(program, glprogram);
     GoUniformfv(glprogram, location, 1, count, value);
 }
 void APIENTRY_GL4ES gl4es_glUniform2fv(GLint location, GLsizei count, const GLfloat *value) {
@@ -340,7 +409,6 @@ void APIENTRY_GL4ES gl4es_glUniform2fv(GLint location, GLsizei count, const GLfl
     PUSH_IF_COMPILING(glUniform2fv);
     GLuint program = glstate->glsl->program; 
     CHECK_PROGRAM(void, program);
-    APPLY_PROGRAM(program, glprogram);
     GoUniformfv(glprogram, location, 2, count, value);
 }
 void APIENTRY_GL4ES gl4es_glUniform3fv(GLint location, GLsizei count, const GLfloat *value) {
@@ -348,7 +416,6 @@ void APIENTRY_GL4ES gl4es_glUniform3fv(GLint location, GLsizei count, const GLfl
     PUSH_IF_COMPILING(glUniform3fv);
     GLuint program = glstate->glsl->program; 
     CHECK_PROGRAM(void, program);
-    APPLY_PROGRAM(program, glprogram);
     GoUniformfv(glprogram, location, 3, count, value);
 }
 void APIENTRY_GL4ES gl4es_glUniform4fv(GLint location, GLsizei count, const GLfloat *value) {
@@ -356,35 +423,30 @@ void APIENTRY_GL4ES gl4es_glUniform4fv(GLint location, GLsizei count, const GLfl
     PUSH_IF_COMPILING(glUniform4fv);
     GLuint program = glstate->glsl->program; 
     CHECK_PROGRAM(void, program);
-    APPLY_PROGRAM(program, glprogram);
     GoUniformfv(glprogram, location, 4, count, value);
 }
 void APIENTRY_GL4ES gl4es_glUniform1iv(GLint location, GLsizei count, const GLint *value) {
     PUSH_IF_COMPILING(glUniform1iv);
     GLuint program = glstate->glsl->program;
     CHECK_PROGRAM(void, program);
-    APPLY_PROGRAM(program, glprogram);
     GoUniformiv(glprogram, location, 1, count, value);
 }
 void APIENTRY_GL4ES gl4es_glUniform2iv(GLint location, GLsizei count, const GLint *value) {
     PUSH_IF_COMPILING(glUniform2iv);
     GLuint program = glstate->glsl->program;
     CHECK_PROGRAM(void, program);
-    APPLY_PROGRAM(program, glprogram);
     GoUniformiv(glprogram, location, 2, count, value);
 }
 void APIENTRY_GL4ES gl4es_glUniform3iv(GLint location, GLsizei count, const GLint *value) {
     PUSH_IF_COMPILING(glUniform3iv);
     GLuint program = glstate->glsl->program;
     CHECK_PROGRAM(void, program);
-    APPLY_PROGRAM(program, glprogram);
     GoUniformiv(glprogram, location, 3, count, value);
 }
 void APIENTRY_GL4ES gl4es_glUniform4iv(GLint location, GLsizei count, const GLint *value) {
     PUSH_IF_COMPILING(glUniform4iv);
     GLuint program = glstate->glsl->program;
     CHECK_PROGRAM(void, program);
-    APPLY_PROGRAM(program, glprogram);
     GoUniformiv(glprogram, location, 4, count, value);
 }
 
@@ -393,7 +455,6 @@ void APIENTRY_GL4ES gl4es_glUniformMatrix2fv(GLint location, GLsizei count, GLbo
     PUSH_IF_COMPILING(glUniformMatrix2fv);
     GLuint program = glstate->glsl->program;
     CHECK_PROGRAM(void, program);
-    APPLY_PROGRAM(program, glprogram);
     GoUniformMatrix2fv(glprogram, location, count, transpose, value);
 }
 
@@ -401,7 +462,6 @@ void APIENTRY_GL4ES gl4es_glProgramUniform1f(GLuint program, GLint location, GLf
     DBG(printf("glUniform1f(%d, %f)\n", location, v0);)
     PUSH_IF_COMPILING(glUniform1f);
     CHECK_PROGRAM(void, program);
-    APPLY_PROGRAM(program, glprogram);
     GoUniformfv(glprogram, location, 1, 1, &v0);
 }
 void APIENTRY_GL4ES gl4es_glProgramUniform2f(GLuint program, GLint location, GLfloat v0, GLfloat v1) {
@@ -409,7 +469,6 @@ void APIENTRY_GL4ES gl4es_glProgramUniform2f(GLuint program, GLint location, GLf
     PUSH_IF_COMPILING(glUniform2f);
     GLfloat fl[2] = {v0, v1};
     CHECK_PROGRAM(void, program);
-    APPLY_PROGRAM(program, glprogram);
     GoUniformfv(glprogram, location, 2, 1, fl);
 }
 void APIENTRY_GL4ES gl4es_glProgramUniform3f(GLuint program, GLint location, GLfloat v0, GLfloat v1, GLfloat v2) {
@@ -417,7 +476,6 @@ void APIENTRY_GL4ES gl4es_glProgramUniform3f(GLuint program, GLint location, GLf
     PUSH_IF_COMPILING(glUniform3f);
     GLfloat fl[3] = {v0, v1, v2};
     CHECK_PROGRAM(void, program);
-    APPLY_PROGRAM(program, glprogram);
     GoUniformfv(glprogram, location, 3, 1, fl);
 }
 void APIENTRY_GL4ES gl4es_glProgramUniform4f(GLuint program, GLint location, GLfloat v0, GLfloat v1, GLfloat v2, GLfloat v3) {
@@ -425,14 +483,12 @@ void APIENTRY_GL4ES gl4es_glProgramUniform4f(GLuint program, GLint location, GLf
     PUSH_IF_COMPILING(glUniform4f);
     GLfloat fl[4] = {v0, v1, v2, v3};
     CHECK_PROGRAM(void, program);
-    APPLY_PROGRAM(program, glprogram);
     GoUniformfv(glprogram, location, 4, 1, fl);
 }
 void APIENTRY_GL4ES gl4es_glProgramUniform1i(GLuint program, GLint location, GLint v0) {
     DBG(printf("glUniform1i(%d, %d)\n", location, v0);)
     PUSH_IF_COMPILING(glUniform1i);
     CHECK_PROGRAM(void, program);
-    APPLY_PROGRAM(program, glprogram);
     GoUniformiv(glprogram, location, 1, 1, &v0);
 }
 void APIENTRY_GL4ES gl4es_glProgramUniform2i(GLuint program, GLint location, GLint v0, GLint v1) {
@@ -440,7 +496,6 @@ void APIENTRY_GL4ES gl4es_glProgramUniform2i(GLuint program, GLint location, GLi
     PUSH_IF_COMPILING(glUniform2i);
     GLint fl[2] = {v0, v1};
     CHECK_PROGRAM(void, program);
-    APPLY_PROGRAM(program, glprogram);
     GoUniformiv(glprogram, location, 2, 1, fl);
 }
 void APIENTRY_GL4ES gl4es_glProgramUniform3i(GLuint program, GLint location, GLint v0, GLint v1, GLint v2) {
@@ -448,7 +503,6 @@ void APIENTRY_GL4ES gl4es_glProgramUniform3i(GLuint program, GLint location, GLi
     PUSH_IF_COMPILING(glUniform3i);
     GLint fl[3] = {v0, v1, v2};
     CHECK_PROGRAM(void, program);
-    APPLY_PROGRAM(program, glprogram);
     GoUniformiv(glprogram, location, 3, 1, fl);
 }
 void APIENTRY_GL4ES gl4es_glProgramUniform4i(GLuint program, GLint location, GLint v0, GLint v1, GLint v2, GLint v3) {
@@ -456,7 +510,6 @@ void APIENTRY_GL4ES gl4es_glProgramUniform4i(GLuint program, GLint location, GLi
     PUSH_IF_COMPILING(glUniform4i);
     GLint fl[4] = {v0, v1, v2, v3};
     CHECK_PROGRAM(void, program);
-    APPLY_PROGRAM(program, glprogram);
     GoUniformiv(glprogram, location, 4, 1, fl);
 }
 //TODO: the "v" variant and matrix variant cannot be pushed simply...
@@ -464,52 +517,44 @@ void APIENTRY_GL4ES gl4es_glProgramUniform1fv(GLuint program, GLint location, GL
     DBG(printf("glUniform1fv(%d, %d, %p) =>(%f)\n", location, count, value, value[0]);)
     PUSH_IF_COMPILING(glUniform1fv);
     CHECK_PROGRAM(void, program);
-    APPLY_PROGRAM(program, glprogram);
     GoUniformfv(glprogram, location, 1, count, value);
 }
 void APIENTRY_GL4ES gl4es_glProgramUniform2fv(GLuint program, GLint location, GLsizei count, const GLfloat *value) {
     DBG(printf("glUniform2fv(%d, %d, %p) =>(%f %f)\n", location, count, value, value[0], value[1]);)
     PUSH_IF_COMPILING(glUniform2fv);
     CHECK_PROGRAM(void, program);
-    APPLY_PROGRAM(program, glprogram);
     GoUniformfv(glprogram, location, 2, count, value);
 }
 void APIENTRY_GL4ES gl4es_glProgramUniform3fv(GLuint program, GLint location, GLsizei count, const GLfloat *value) {
     DBG(printf("glUniform3fv(%d, %d, %p) =>(%f %f, %f)\n", location, count, value, value[0], value[1], value[2]);)
     PUSH_IF_COMPILING(glUniform3fv);
     CHECK_PROGRAM(void, program);
-    APPLY_PROGRAM(program, glprogram);
     GoUniformfv(glprogram, location, 3, count, value);
 }
 void APIENTRY_GL4ES gl4es_glProgramUniform4fv(GLuint program, GLint location, GLsizei count, const GLfloat *value) {
     DBG(printf("glUniform4fv(%d, %d, %p) =>(%f %f, %f, %f)\n", location, count, value, value[0], value[1], value[2], value[3]);)
     PUSH_IF_COMPILING(glUniform4fv);
     CHECK_PROGRAM(void, program);
-    APPLY_PROGRAM(program, glprogram);
     GoUniformfv(glprogram, location, 4, count, value);
 }
 void APIENTRY_GL4ES gl4es_glProgramUniform1iv(GLuint program, GLint location, GLsizei count, const GLint *value) {
     PUSH_IF_COMPILING(glUniform1iv);
     CHECK_PROGRAM(void, program);
-    APPLY_PROGRAM(program, glprogram);
     GoUniformiv(glprogram, location, 1, count, value);
 }
 void APIENTRY_GL4ES gl4es_glProgramUniform2iv(GLuint program, GLint location, GLsizei count, const GLint *value) {
     PUSH_IF_COMPILING(glUniform2iv);
     CHECK_PROGRAM(void, program);
-    APPLY_PROGRAM(program, glprogram);
     GoUniformiv(glprogram, location, 2, count, value);
 }
 void APIENTRY_GL4ES gl4es_glProgramUniform3iv(GLuint program, GLint location, GLsizei count, const GLint *value) {
     PUSH_IF_COMPILING(glUniform3iv);
     CHECK_PROGRAM(void, program);
-    APPLY_PROGRAM(program, glprogram);
     GoUniformiv(glprogram, location, 3, count, value);
 }
 void APIENTRY_GL4ES gl4es_glProgramUniform4iv(GLuint program, GLint location, GLsizei count, const GLint *value) {
     PUSH_IF_COMPILING(glUniform4iv);
     CHECK_PROGRAM(void, program);
-    APPLY_PROGRAM(program, glprogram);
     GoUniformiv(glprogram, location, 4, count, value);
 }
 
@@ -517,7 +562,6 @@ void APIENTRY_GL4ES gl4es_glProgramUniformMatrix2fv(GLuint program, GLint locati
     DBG(printf("glUniformMatrix2fv(%d, %d, %d, %p)\n", location, count, transpose, value);)
     PUSH_IF_COMPILING(glUniformMatrix2fv);
     CHECK_PROGRAM(void, program);
-    APPLY_PROGRAM(program, glprogram);
     GoUniformMatrix2fv(glprogram, location, count, transpose, value);
 }
 
@@ -531,14 +575,12 @@ void GoUniformMatrix2fv(program_t *glprogram, GLint location, GLsizei count, GLb
         errorShim(GL_INVALID_VALUE);
         return;
     }
-    khint_t k;
-    uniform_t *m;
-    k = kh_get(uniformlist, glprogram->uniform, location);
-    if (k==kh_end(glprogram->uniform)) {
+    uniform_t *m = find_uniform(glprogram, location);
+    if (!m) {
         errorShim(GL_INVALID_OPERATION);
         return;
     }
-    m = kh_value(glprogram->uniform, k);
+    if(m->arrsize>1 && count>m->size) count = m->size;   // what lies past the active array is ignored
     if(m->type!=GL_FLOAT_MAT2  || count>m->size) {
         errorShim(GL_INVALID_OPERATION);
         return;
@@ -575,12 +617,8 @@ void GoUniformMatrix2fv(program_t *glprogram, GLint location, GLsizei count, GLb
     }
     // update uniform
     memcpy((char*)glprogram->cache.cache + m->cache_offs, v, rsize);
-    LOAD_GLES2(glUniformMatrix2fv);
-    if (gles_glUniformMatrix2fv) {
-        gles_glUniformMatrix2fv(m->id, count, GL_FALSE, v);
-        errorGL();
-    } else
-        errorShim(GL_INVALID_OPERATION);    // no GLSL hardware
+    mark_uniform(glprogram, m, count);
+    noerrorShim();
     free(heaptmp);
 }
 
@@ -589,7 +627,6 @@ void APIENTRY_GL4ES gl4es_glUniformMatrix3fv(GLint location, GLsizei count, GLbo
     PUSH_IF_COMPILING(glUniformMatrix3fv);
     GLuint program = glstate->glsl->program;
     CHECK_PROGRAM(void, program);
-    APPLY_PROGRAM(program, glprogram);
     GoUniformMatrix3fv(glprogram, location, count, transpose, value);
 }
 
@@ -597,7 +634,6 @@ void APIENTRY_GL4ES gl4es_glProgramUniformMatrix3fv(GLuint program, GLint locati
     DBG(printf("glUniformMatrix3fv(%d, %d, %d, %p)\n", location, count, transpose, value);)
     PUSH_IF_COMPILING(glUniformMatrix3fv);
     CHECK_PROGRAM(void, program);
-    APPLY_PROGRAM(program, glprogram);
     GoUniformMatrix3fv(glprogram, location, count, transpose, value);
 }
 
@@ -611,14 +647,12 @@ void GoUniformMatrix3fv(program_t *glprogram, GLint location, GLsizei count, GLb
         errorShim(GL_INVALID_VALUE);
         return;
     }
-    khint_t k;
-    uniform_t *m;
-    k = kh_get(uniformlist, glprogram->uniform, location);
-    if (k==kh_end(glprogram->uniform)) {
+    uniform_t *m = find_uniform(glprogram, location);
+    if (!m) {
         errorShim(GL_INVALID_OPERATION);
         return;
     }
-    m = kh_value(glprogram->uniform, k);
+    if(m->arrsize>1 && count>m->size) count = m->size;   // what lies past the active array is ignored
     if(m->type!=GL_FLOAT_MAT3  || count>m->size) {
         errorShim(GL_INVALID_OPERATION);
         return;
@@ -655,12 +689,8 @@ void GoUniformMatrix3fv(program_t *glprogram, GLint location, GLsizei count, GLb
     }
     // update uniform
     memcpy((char*)glprogram->cache.cache + m->cache_offs, v, rsize);
-    LOAD_GLES2(glUniformMatrix3fv);
-    if (gles_glUniformMatrix3fv) {
-        gles_glUniformMatrix3fv(m->id, count, GL_FALSE, v);
-        errorGL();
-    } else
-        errorShim(GL_INVALID_OPERATION);    // no GLSL hardware
+    mark_uniform(glprogram, m, count);
+    noerrorShim();
     free(heaptmp);
 }
 void APIENTRY_GL4ES gl4es_glUniformMatrix4fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat *value) {
@@ -668,14 +698,12 @@ void APIENTRY_GL4ES gl4es_glUniformMatrix4fv(GLint location, GLsizei count, GLbo
     PUSH_IF_COMPILING(glUniformMatrix4fv);
     GLuint program = glstate->glsl->program;
     CHECK_PROGRAM(void, program);
-    APPLY_PROGRAM(program, glprogram);
     GoUniformMatrix4fv(glprogram, location, count, transpose, value);
 }
 void APIENTRY_GL4ES gl4es_glProgramUniformMatrix4fv(GLuint program, GLint location, GLsizei count, GLboolean transpose, const GLfloat *value) {
     DBG(printf("glUniformMatrix4fv(%d, %d, %d, %p) p=>(%f, %f, %f, %f, %f...)\n", location, count, transpose, value, value[0], value[1], value[2], value[3], value[4]);)
     PUSH_IF_COMPILING(glUniformMatrix4fv);
     CHECK_PROGRAM(void, program);
-    APPLY_PROGRAM(program, glprogram);
     GoUniformMatrix4fv(glprogram, location, count, transpose, value);
 }
 
@@ -689,14 +717,12 @@ void GoUniformMatrix4fv(program_t *glprogram, GLint location, GLsizei count, GLb
         errorShim(GL_INVALID_VALUE);
         return;
     }
-    khint_t k;
-    uniform_t *m;
-    k = kh_get(uniformlist, glprogram->uniform, location);
-    if (k==kh_end(glprogram->uniform)) {
+    uniform_t *m = find_uniform(glprogram, location);
+    if (!m) {
         errorShim(GL_INVALID_OPERATION);
         return;
     }
-    m = kh_value(glprogram->uniform, k);
+    if(m->arrsize>1 && count>m->size) count = m->size;   // what lies past the active array is ignored
     if(m->type!=GL_FLOAT_MAT4  || count>m->size) {
         errorShim(GL_INVALID_OPERATION);
         return;
@@ -731,17 +757,8 @@ void GoUniformMatrix4fv(program_t *glprogram, GLint location, GLsizei count, GLb
     }
     // update uniform
     memcpy((char*)glprogram->cache.cache + m->cache_offs, v, rsize);
-    LOAD_GLES2(glUniformMatrix4fv);
-    if (gles_glUniformMatrix4fv) {
-        if(m->arrsize>1) // some drivers drop uploads to elements of an array uniform past the first, so the whole array goes through its base location
-            gles_glUniformMatrix4fv(m->id-m->elem, m->arrsize, GL_FALSE, (const GLfloat*)((char*)glprogram->cache.cache + m->cache_offs - m->elem*uniformsize(GL_FLOAT_MAT4)));
-        else
-            gles_glUniformMatrix4fv(m->id, count, GL_FALSE, v);
-        errorGL();
-    } else {
-        //printf("No GLES2 function\n");
-        errorShim(GL_INVALID_OPERATION);    // no GLSL hardware
-    }
+    mark_uniform(glprogram, m, count);
+    noerrorShim();
     free(heaptmp);
 }
 
@@ -752,13 +769,9 @@ int GetUniformi(program_t *glprogram, GLint location)
         return 0;
     }
 
-    khint_t k;
-    uniform_t *m;
-    k = kh_get(uniformlist, glprogram->uniform, location);
-    if (k==kh_end(glprogram->uniform)) {
+    uniform_t *m = find_uniform(glprogram, location);
+    if (!m)
         return 0;
-    }
-    m = kh_value(glprogram->uniform, k);
 
     // ok, grab the value in the cache
     GLint ret;
@@ -773,13 +786,9 @@ const char* GetUniformName(program_t *glprogram, GLint location)
         return 0;
     }
 
-    khint_t k;
-    uniform_t *m;
-    k = kh_get(uniformlist, glprogram->uniform, location);
-    if (k==kh_end(glprogram->uniform)) {
+    uniform_t *m = find_uniform(glprogram, location);
+    if (!m)
         return 0;
-    }
-    m = kh_value(glprogram->uniform, k);
 
     // ok, grab the value in the cache
     return m->name;

@@ -141,11 +141,12 @@ EXPORT extern void *egl;
   #define THREAD_LOCAL 
 #endif
 
+// A function already found is tested first: `first` is thread-local, which costs a call in a shared library
 #define DEFINE_RAW(lib, name) static name##_PTR lib##_##name = NULL
 #define LOAD_RAW(lib, name, ...) \
     { \
         static THREAD_LOCAL bool first = true; \
-        if (first) { \
+        if (!lib##_##name && first) { \
             first = false; \
             if (lib != NULL) { \
                 lib##_##name = (name##_PTR)__VA_ARGS__; \
@@ -157,7 +158,7 @@ EXPORT extern void *egl;
 #define LOAD_RAW_3(lib, name, fnc1, fnc2, ...) \
     { \
         static THREAD_LOCAL bool first = true; \
-        if (first) { \
+        if (!lib##_##name && first) { \
             first = false; \
             if (lib != NULL) { \
                 lib##_##name = (name##_PTR)fnc1; \
@@ -173,7 +174,7 @@ EXPORT extern void *egl;
 #define LOAD_RAW_SILENT(lib, name, ...) \
     { \
         static THREAD_LOCAL bool first = true; \
-        if (first) { \
+        if (!lib##_##name && first) { \
             first = false; \
             if (lib != NULL) { \
                 lib##_##name = (name##_PTR)__VA_ARGS__; \
@@ -184,7 +185,7 @@ EXPORT extern void *egl;
 #define LOAD_RAW_ALT(lib, alt, name, ...) \
     { \
         static THREAD_LOCAL bool first = true; \
-        if (first) { \
+        if (!lib##_##name && first) { \
             first = false; \
             if (lib != NULL) { \
                 lib##_##name = (name##_PTR)__VA_ARGS__; \

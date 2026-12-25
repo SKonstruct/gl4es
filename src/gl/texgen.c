@@ -94,7 +94,7 @@ void APIENTRY_GL4ES gl4es_glTexGenfv(GLenum coord, GLenum pname, const GLfloat *
         case GL_EYE_PLANE: {
             // need to transform here
             GLfloat pe[4];
-            vector_matrix(param, getInvMVMat(), pe);
+            matrix_vector(getInvMVMat(), param, pe);
             switch (coord) {
                 case GL_S:
                     memcpy(glstate->texgen[glstate->texture.active].S_E, pe, 4 * sizeof(GLfloat));

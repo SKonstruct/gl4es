@@ -102,7 +102,7 @@ typedef enum {
     MAT_MAX
 } reserved_matrix_t;
 
-typedef struct {
+typedef struct uniform_s {
     GLuint          internal_id; // internal id of the uniform
     GLuint          id;     // glsl id of the uniform
     GLenum          type;   // type of the uniform (GL_VERTEX or GL_FRAGMENT)
@@ -115,6 +115,8 @@ typedef struct {
     int             parent_size;    // 0 means not found in parent... like for builtin
     int             elem;       // index of this element in its array uniform
     int             arrsize;    // element count of the array uniform (1 for a plain uniform)
+    int             dirty;      // elements changed in the cache but not in the driver yet (0: none)
+    struct uniform_s *base;     // first element, for a mat4 array that is uploaded whole (itself otherwise)
 } uniform_t;
 
 KHASH_MAP_DECLARE_INT(uniformlist, uniform_t *);
@@ -220,10 +222,22 @@ typedef struct {
     int             default_fragment;
     shaderconv_need_t *default_need;    // filled only if default_vertex or default_fragment is used
     int             va_size[MAX_VATTRIB];
+    int             va_slot[MAX_VATTRIB];   // which of the VAO's arrays feeds this location
     khash_t(attribloclist)     *attribloc;
     khash_t(uniformlist) *uniform;
     int             num_uniform;
     uniformcache_t  cache;
+    uniform_t       **uniform_loc;  // uniforms by location, for the locations below uniform_nloc
+    int             uniform_nloc;
+    uniform_t       **uniform_dirty;    // uniforms flushUniforms has to upload
+    int             uniform_ndirty;
+    int             uniform_capdirty;
+    unsigned int    uniform_gen;    // changes with every value the app sets
+    unsigned int    uniform_synced; // for a fpe custom program: the parent's uniform_gen it was last synchronized with
+    unsigned int    texmat_mask;    // texture units with a builtin texture matrix
+    unsigned int    texenv_mask;    // texture units with a builtin texenv uniform
+    unsigned int    texgen_mask;    // texture units with a builtin texgen uniform
+    int             texsampler_set; // the builtin samplers got their unit
     // builtin attrib
     int                             has_builtin_attrib;
     GLint                           builtin_attrib[ATT_MAX];
@@ -256,6 +270,9 @@ typedef struct {
     GLint                           builtin_texenvalphascale[MAX_TEX];
     GLint                           builtin_texadjust[MAX_TEX];
     int                             has_builtin_texadjust;
+    GLint                           builtin_texborder[MAX_TEX];
+    GLint                           builtin_texbordercolor[MAX_TEX];
+    int                             has_builtin_texborder;
     texunit_t                       texunits[MAX_TEX];
     int                             has_builtin_blendcolor;
     GLint                           builtin_blendcolor;
@@ -337,6 +354,10 @@ void GoUniformMatrix2fv(program_t *glprogram, GLint location, GLsizei count, GLb
 void GoUniformMatrix3fv(program_t *glprogram, GLint location, GLsizei count, GLboolean transpose, const GLfloat *value);
 void GoUniformMatrix4fv(program_t *glprogram, GLint location, GLsizei count, GLboolean transpose, const GLfloat *value);
 int GetUniformi(program_t *glprogram, GLint location);
+// GoUniform* only update the cache: this sends what changed. The program must be the current one in the driver
+void flushUniforms(program_t *glprogram);
+// Set the value of one uniform (not an array) from its descriptor. `n` is the number of 32bits values
+void SetUniformValue(program_t *glprogram, uniform_t *m, const void *value, int n);
 const char* GetUniformName(program_t *glprogram, GLint location);
 
 GLvoid APIENTRY_GL4ES glBindAttribLocationARB(GLhandleARB programObj, GLuint index, const GLcharARB *name);

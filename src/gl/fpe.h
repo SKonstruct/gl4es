@@ -11,6 +11,9 @@
 
 */
 
+#include <stdint.h>
+#include <string.h>
+
 #include "gles.h"
 #include "program.h"
 
@@ -149,6 +152,8 @@ typedef struct fpe_texture_s {
   unsigned int textype:3;               // textures type stored on 3 bits
   unsigned int texadjust:1;             // flags if texture need adjustement
   unsigned int texformat:3;             // textures (simplified) internal format on 3 bits
+  unsigned int texborder_s:1;           // GL_CLAMP_TO_BORDER on S
+  unsigned int texborder_t:1;           // GL_CLAMP_TO_BORDER on T
 } fpe_texture_t;
 
 typedef struct fpe_texenv_s {
@@ -224,6 +229,28 @@ typedef struct fpe_state_s {
 } fpe_state_t;
 #pragma pack()
 
+static inline uint64_t fpe_HashState(const fpe_state_t *state) {
+  const char* p = (const char*)state;
+  uint64_t h[4] = {1, 2, 3, 4};
+  uint64_t v[4];
+  size_t i;
+  for (i=0; i+sizeof(v)<=sizeof(fpe_state_t); i+=sizeof(v)) {
+    memcpy(v, p+i, sizeof(v));
+    for (int j=0; j<4; ++j)
+      h[j] = (h[j] ^ v[j]) * 0x9E3779B97F4A7C15ull;
+  }
+  memset(v, 0, sizeof(v));
+  memcpy(v, p+i, sizeof(fpe_state_t)-i);
+  for (int j=0; j<4; ++j)
+    h[j] = (h[j] ^ v[j]) * 0x9E3779B97F4A7C15ull;
+  // the product carries upwards only, so fold the high bits back
+  uint64_t r = (h[0] ^ (h[1]>>29)) * 0x9E3779B97F4A7C15ull;
+  r = (r ^ (r>>32) ^ h[2] ^ (h[3]>>29)) * 0x9E3779B97F4A7C15ull;
+  r ^= h[1] ^ h[3];
+  r *= 0x9E3779B97F4A7C15ull;
+  return r ^ (r>>32);
+}
+
 typedef struct fpe_fpe_s {
   GLuint  frag, vert, prog;   // shader info
   fpe_state_t state;          // state relevant to the current fpe program
@@ -240,6 +267,9 @@ typedef struct scratch_s {
     int         size;
 } scratch_t;
 void free_scratch(scratch_t* scratch);
+
+// Results realize_glenv remembers point to fpe_fpe_t and program_t: call this when one is freed or linked again
+void fpe_ForgetPrograms(void);
 
 fpe_fpe_t *fpe_GetCache(fpe_cache_t *cur, fpe_state_t *state, int fixed);
 void fpe_disposeCache(fpe_cache_t* cache, int freeprog);

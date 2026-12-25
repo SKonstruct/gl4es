@@ -284,6 +284,7 @@ void APIENTRY_GL4ES gl4es_glPushAttrib(GLbitfield mask) {
             cur->texgen_t[a] = glstate->enable.texgen_t[a];
             cur->texgen_q[a] = glstate->enable.texgen_q[a];
             cur->texgen[a] = glstate->texgen[a];   // all mode and planes per texture in 1 line
+            if(glstate->fpe_state) cur->fpe_texgen[a] = glstate->fpe_state->texgen[a];
             cur->texenv_mode[a] = glstate->texenv[a].env.mode;
             memcpy(cur->texenv_color[a], glstate->texenv[a].env.color, 4*sizeof(GLfloat));
             for (int j=0; j<ENABLED_TEXTURE_LAST; j++)
@@ -468,6 +469,12 @@ DBG(printf("glPopAttrib()\n");)
             glstate->enable.texgen_s[a] = cur->texgen_s[a];
             glstate->enable.texgen_t[a] = cur->texgen_t[a];
             glstate->enable.texgen_q[a] = cur->texgen_q[a];
+            if(glstate->fpe_state) {
+                glstate->fpe_state->texgen[a].texgen_s = cur->texgen_s[a]?1:0;
+                glstate->fpe_state->texgen[a].texgen_t = cur->texgen_t[a]?1:0;
+                glstate->fpe_state->texgen[a].texgen_r = cur->texgen_r[a]?1:0;
+                glstate->fpe_state->texgen[a].texgen_q = cur->texgen_q[a]?1:0;
+            }
         }
         if (glstate->texture.active != old_tex) gl4es_glActiveTexture(GL_TEXTURE0+old_tex);
     }
@@ -616,7 +623,19 @@ DBG(printf("glPopAttrib()\n");)
             glstate->enable.texgen_s[a] = cur->texgen_s[a];
             glstate->enable.texgen_t[a] = cur->texgen_t[a];
             glstate->enable.texgen_q[a] = cur->texgen_q[a];
+            if(glstate->fpe_state) {
+                glstate->fpe_state->texgen[a].texgen_s = cur->texgen_s[a]?1:0;
+                glstate->fpe_state->texgen[a].texgen_t = cur->texgen_t[a]?1:0;
+                glstate->fpe_state->texgen[a].texgen_r = cur->texgen_r[a]?1:0;
+                glstate->fpe_state->texgen[a].texgen_q = cur->texgen_q[a]?1:0;
+            }
             glstate->texgen[a] = cur->texgen[a];   // all mode and planes per texture in 1 line
+            if(glstate->fpe_state) {
+                glstate->fpe_state->texgen[a].texgen_s_mode = cur->fpe_texgen[a].texgen_s_mode;
+                glstate->fpe_state->texgen[a].texgen_t_mode = cur->fpe_texgen[a].texgen_t_mode;
+                glstate->fpe_state->texgen[a].texgen_r_mode = cur->fpe_texgen[a].texgen_r_mode;
+                glstate->fpe_state->texgen[a].texgen_q_mode = cur->fpe_texgen[a].texgen_q_mode;
+            }
             // restore through gl4es_glTexEnv* (not a struct copy): they also
             // refresh the fpe_state bits the shader generator reads
             if (cur->texenv_mode[a] != glstate->texenv[a].env.mode) {

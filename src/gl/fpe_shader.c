@@ -179,7 +179,7 @@ const char* const* fpe_VertexShader(shaderconv_need_t* need, fpe_state_t *state)
     int pointsprite = state->pointsprite;
     int headers = 0;
     int planes = state->plane;
-    char buff[1024];
+    char buff[4096];
     int need_vertex = 0;
     int need_eyeplane[MAX_TEX][4] = {0};
     int need_objplane[MAX_TEX][4] = {0};
@@ -598,11 +598,11 @@ const char* const* fpe_VertexShader(shaderconv_need_t* need, fpe_state_t *state)
     if(comments)
         ShadAppend("// texturing\n");
     if(texgens)
-        ShadAppend("vec4 tmp_tcoor;\n");
+        ShadAppend("highp vec4 tmp_tcoor;\n");
     int spheremap = 0;
     int reflectmap = 0;
     if(texmats)
-        ShadAppend("vec4 tmp_tex;\n");
+        ShadAppend("highp vec4 tmp_tex;\n");
     for (int i=0; i<hardext.maxtex; i++) {
         int t = state->texture[i].textype;
         if(need && (need->need_texs&(1<<i)) && t==0)
@@ -635,7 +635,8 @@ const char* const* fpe_VertexShader(shaderconv_need_t* need, fpe_state_t *state)
                 }
                 sprintf(texcoord, "tmp_tcoor");
                 ShadAppend("tmp_tcoor=vec4(0., 0., 0., 1.);\n");
-                if(mat) {
+                // a projected texture divides by q, so a generated q is needed even for a 2D lookup
+                if(mat || tg[3]!=FPE_TG_NONE) {
                     ntc = 4;
                 }
                 for (int j=0; j<ntc; j++) {
@@ -751,11 +752,11 @@ const char* const* fpe_VertexShader(shaderconv_need_t* need, fpe_state_t *state)
         char tmp[100];
         for (int j=0; j<4; j++) {
             if(need_objplane[i][j]) {
-                sprintf(tmp, "uniform vec4 _gl4es_ObjectPlane%c_%d;\n", texcoordNAME[j], i);
+                sprintf(tmp, "uniform highp vec4 _gl4es_ObjectPlane%c_%d;\n", texcoordNAME[j], i);
                 strcat(buff, tmp);
             }
             if(need_eyeplane[i][j]) {
-                sprintf(tmp, "uniform vec4 _gl4es_EyePlane%c_%d;\n", texcoordNAME[j], i);
+                sprintf(tmp, "uniform highp vec4 _gl4es_EyePlane%c_%d;\n", texcoordNAME[j], i);
                 strcat(buff, tmp);
             }
         }
@@ -824,6 +825,14 @@ const char* const* fpe_FragmentShader(shaderconv_need_t* need, fpe_state_t *stat
     int is_default = !need;
     int companion = !is_default;
     if(!state) state = &default_state;
+    if(companion) {
+        // only the texture coordinates the vertex shader writes can be read
+        if(state != &default_state) default_state = *state;
+        state = &default_state;
+        for (int i=0; i<MAX_TEX; i++)
+            if(!(need->need_texs&(1<<i)))
+                state->texture[i].textype = 0;
+    }
     int headers = 0;
     int lighting = state->lighting;
     int twosided = state->twosided && lighting;
@@ -831,7 +840,7 @@ const char* const* fpe_FragmentShader(shaderconv_need_t* need, fpe_state_t *stat
     int secondary = is_default?((state->colorsum && !(lighting && light_separate)) || fpe_texenvSecondary(state)):need->need_secondary;
     int alpha_test = state->alphatest;
     int alpha_func = state->alphafunc;
-    int fog = is_default?state->fog:need->need_fogcoord;
+    int fog = state->fog && (is_default || need->need_fogcoord);
     int fogsource = state->fogsource;
     int fogmode = state->fogmode;
     int fogdist = state->fogdist;
@@ -890,7 +899,7 @@ const char* const* fpe_FragmentShader(shaderconv_need_t* need, fpe_state_t *stat
             }
         }
     }
-    if(fog) {
+    if(fog && !companion) {
         if(fogvertex) {
             ShadAppend("varying mediump float FogF;\n");
             headers++;
@@ -919,15 +928,19 @@ const char* const* fpe_FragmentShader(shaderconv_need_t* need, fpe_state_t *stat
     for (int i=0; i<hardext.maxtex; i++) {
         int t = state->texture[i].textype;
         if(point && !pointsprite) t=0;
-        if(!is_default)
-            if(t && !need->need_texs&(1<<i))
-                t = 0;
         if(t) {
-            sprintf(buff, "varying highp %s _gl4es_TexCoord_%d;\n", texvecsize[t-1], i);
-            ShadAppend(buff);
+            if(!companion) {
+                sprintf(buff, "varying highp %s _gl4es_TexCoord_%d;\n", texvecsize[t-1], i);
+                ShadAppend(buff);
+            }
             sprintf(buff, "uniform %s _gl4es_TexSampler_%d;\n", texsampler[t-1], i);
             ShadAppend(buff);
             headers++;
+            if(state->texture[i].texborder_s || state->texture[i].texborder_t) {
+                sprintf(buff, "uniform highp vec4 _gl4es_TexBorder_%d;\nuniform vec4 _gl4es_TexBorderColor_%d;\n", i, i);
+                ShadAppend(buff);
+                headers+=2;
+            }
 
             int texenv = state->texenv[i].texenv;
             if (texenv>=FPE_COMBINE) {
@@ -986,7 +999,11 @@ const char* const* fpe_FragmentShader(shaderconv_need_t* need, fpe_state_t *stat
 
     //*** initial color
     if(companion) {
-        ShadAppend("vec4 fColor = gl_Color;\n");
+        // the names the combiner sources use (fpe_texenvSrc)
+        ShadAppend("vec4 Color = gl_Color;\n");
+        if(fpe_texenvSecondary(state))
+            ShadAppend(secondary?"vec4 SecColor = gl_SecondaryColor;\n":"vec4 SecColor = vec4(0.0);\n");
+        ShadAppend("vec4 fColor = Color;\n");
     } else {
         sprintf(buff, "vec4 fColor = %s;\n", twosided?"(gl_FrontFacing)?Color:BackColor":"Color");
         ShadAppend(buff);
@@ -1003,9 +1020,23 @@ const char* const* fpe_FragmentShader(shaderconv_need_t* need, fpe_state_t *stat
                         sprintf(buff, "vec4 texColor%d = %s(_gl4es_TexSampler_%d, vec2(gl_PointCoord.x, 1.-gl_PointCoord.y));\n", i, texnoproj[t-1], i);
                     else
                         sprintf(buff, "vec4 texColor%d = %s(_gl4es_TexSampler_%d, gl_PointCoord);\n", i, texnoproj[t-1], i);
-                } else
+                } else if(companion)
+                    sprintf(buff, "vec4 texColor%d = %s(_gl4es_TexSampler_%d, gl_TexCoord[%d].%s);\n", i, texname[t-1], i, i, texxyzsize[t-1]);
+                else
                     sprintf(buff, "vec4 texColor%d = %s(_gl4es_TexSampler_%d, _gl4es_TexCoord_%d);\n", i, texname[t-1], i, i);
                 ShadAppend(buff);
+                // GLES has no border clamp everywhere, so the border is mixed in here
+                int border_s = state->texture[i].texborder_s, border_t = state->texture[i].texborder_t;
+                if((border_s || border_t) && !(point && pointsprite && pointsprite_coord)) {
+                    char coord[40], weight[40];
+                    sprintf(coord, companion?"gl_TexCoord[%d]":"_gl4es_TexCoord_%d", i);
+                    sprintf(weight, border_s && border_t?"border%d.x * border%d.y":border_s?"border%d.x":"border%d.y", i, i);
+                    sprintf(buff, "highp vec2 border%d = %s.st / %s.q;\n"
+                        "border%d = clamp(border%d * _gl4es_TexBorder_%d.xy + 0.5, 0., 1.) * clamp((_gl4es_TexBorder_%d.zw - border%d) * _gl4es_TexBorder_%d.xy + 0.5, 0., 1.);\n"
+                        "texColor%d = mix(_gl4es_TexBorderColor_%d, texColor%d, %s);\n",
+                        i, coord, coord, i, i, i, i, i, i, i, i, i, weight);
+                    ShadAppend(buff);
+                }
             }
         }
 
@@ -1428,7 +1459,9 @@ const char* const* fpe_FragmentShader(shaderconv_need_t* need, fpe_state_t *stat
             ShadAppend("fColor.rgb = mix(gl_Fog.color.rgb, fColor.rgb, FogF);\n");
         } else {
             char fogsrc[50];
-            if(fogsource==FPE_FOG_SRC_COORD)
+            if(companion)
+                strcpy(fogsrc, "gl_FogFragCoord");
+            else if(fogsource==FPE_FOG_SRC_COORD)
                 strcpy(fogsrc, "FogSrc");
             else switch(fogdist) {
                 case FPE_FOG_DIST_RADIAL: strcpy(fogsrc, "length(FogSrc)"); break;
@@ -1707,6 +1740,7 @@ const char* const* fpe_CustomVertexShader(const char* initial, fpe_state_t* stat
 
     strcpy(shad, "");
     ShadAppend(initial);
+    ShadAppend("\n");   // the source may end in a comment
 
     int color = default_fragment?(strstr(initial, "_gl4es_Color")?0:1):0;   // need to add a simple color variant?
 if(default_fragment) printf("fpe_CustomVertexShader(%p, %p, %d)\n%s\ncolor=%d\n", initial, state, default_fragment, initial, color);
@@ -1779,6 +1813,7 @@ const char* const* fpe_CustomFragmentShader(const char* initial, fpe_state_t* st
         ShadAppend("#extension GL_ARM_shader_framebuffer_fetch : enable\n");
     }
     ShadAppend(initial);
+    ShadAppend("\n");   // the source may end in a comment
 
     // add some varying
     if(planes) {
@@ -1845,6 +1880,9 @@ const char* const* fpe_CustomFragmentShader(const char* initial, fpe_state_t* st
                 // against ref, with a ±0.5 tolerance window for the GL_EQUAL/GL_NOTEQUAL cases
                 // to avoid fp-bin fragility (PVR fp16 mediump speckle).
                 const char* frg = is_fragcolor?"_gl4es_FragColor":"gl_FragData[0]";
+                // OpenGL clamps the color before the test
+                sprintf(buff, " %s.a = clamp(%s.a, 0., 1.);\n", frg, frg);
+                ShadAppend(buff);
                 switch (alpha_func) {
                     case FPE_LESS:
                         sprintf(buff, " if (%s.a*255. >= _gl4es_AlphaRef) discard;\n", frg); break;

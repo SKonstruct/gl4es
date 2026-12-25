@@ -34,6 +34,11 @@ option(DEFAULT_FB "Set to '1', '2' or '3', overrides DEFAULT_FB env variable" ${
 option(USE_ANDROID_LOG "Set to ON to use Android log instead of stdio" ${USE_ANDROID_LOG})
 option(EGL_WRAPPER "Set to ON to build EGL wrapper" ${EGL_WRAPPER})
 option(GLX_STUBS "Set to ON to build GLX function stubs" ${GLX_STUBS})
+option(DRAW_DEBUG "Set to ON to build the per-draw debugger (LIBGL_DRAWDEBUG, see src/gl/drawdebug.c)" ${DRAW_DEBUG})
+
+if(DRAW_DEBUG)
+    add_definitions(-DDRAW_DEBUG)
+endif()
 
 include(CheckSymbolExists)
 check_symbol_exists(backtrace "execinfo.h" HAS_BACKTRACE)

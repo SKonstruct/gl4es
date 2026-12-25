@@ -1,6 +1,7 @@
 #ifndef _GL4ES_STACK_H_
 #define _GL4ES_STACK_H_
 
+#include "fpe.h"
 #include "gles.h"
 #include "state.h"
 #include "texture.h"
@@ -146,6 +147,7 @@ typedef struct _glstack_t {
     // GL_TEXTURE_BIT
     GLint texture[MAX_TEX][ENABLED_TEXTURE_LAST];
     texgen_state_t texgen[MAX_TEX];
+    fpe_texgen_t fpe_texgen[MAX_TEX];
     GLenum texenv_mode[MAX_TEX];
     GLfloat texenv_color[MAX_TEX][4];
     GLint active;
@@ -183,7 +185,7 @@ typedef struct _glclientstack_t {
 
     // GL_CLIENT_VERTEX_ARRAY_BIT
 	GLuint client;
-    vertexattrib_t vertexattrib[MAX_VATTRIB];
+    vertexattrib_t vertexattrib[VAO_VATTRIB];
     unsigned int len;
     unsigned int cap;
 } glclientstack_t;

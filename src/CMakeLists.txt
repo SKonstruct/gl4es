@@ -16,6 +16,7 @@ SET(GL_SRC
     ${CMAKE_CURRENT_SOURCE_DIR}/gl/decompress.c
     ${CMAKE_CURRENT_SOURCE_DIR}/gl/depth.c
     ${CMAKE_CURRENT_SOURCE_DIR}/gl/directstate.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/gl/drawdebug.c
     ${CMAKE_CURRENT_SOURCE_DIR}/gl/drawing.c
     ${CMAKE_CURRENT_SOURCE_DIR}/gl/enable.c
     ${CMAKE_CURRENT_SOURCE_DIR}/gl/envvars.c

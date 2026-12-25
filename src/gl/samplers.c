@@ -116,6 +116,8 @@ void gl4es_glBindSampler(GLuint unit, GLuint sampler)
     }
     noerrorShim();
     glstate->samplers.sampler[unit] = s;
+    if(glstate->fpe_bound_changed<unit+1)
+        glstate->fpe_bound_changed = unit+1;
     if(glstate->bound_changed<unit+1)
         glstate->bound_changed = unit+1;
 }
@@ -194,6 +196,8 @@ int samplerParameterfv(glsampler_t* sampler, GLenum pname, const GLfloat *params
                     errorShim(GL_INVALID_ENUM);
                     return 1;
             }
+            if((param==GL_CLAMP_TO_BORDER) != ((pname==GL_TEXTURE_WRAP_S?sampler->wrap_s:sampler->wrap_t)==GL_CLAMP_TO_BORDER))
+                glstate->fpe_bound_changed = hardext.maxtex;    // the shader draws the border
             if(pname==GL_TEXTURE_WRAP_S) sampler->wrap_s = param;
             if(pname==GL_TEXTURE_WRAP_T) sampler->wrap_t = param;
             if(pname==GL_TEXTURE_WRAP_R) sampler->wrap_r = param;

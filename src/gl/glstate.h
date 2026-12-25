@@ -42,7 +42,7 @@ struct glstate_s {
     glvao_t             *vao;
     glbuffer_t          *defaultvbo; 
     glvao_t             *defaultvao;
-    GLfloat             vavalue[MAX_VATTRIB][4];    // the "static" value of a VA
+    GLfloat             vavalue[VAO_VATTRIB][4];    // the "static" value of a VA
     GLfloat             *vertex;                    // shortcut to actual vavalue...
     GLfloat             *color;
     GLfloat             *secondary;
@@ -85,6 +85,7 @@ struct glstate_s {
     fpe_fpe_t           *fpe;
     fpestatus_t         fpe_client;
     fpe_cache_t         *fpe_cache;
+    struct fpe_memo_s   *fpe_memo;          // programs found for the last fpe_state (see fpe_Memo)
     gleshard_t          *gleshard;          //shared
     glesblit_t          *blit;
     glesaccum_t         *accum;             // accumulation-buffer emulation (accum.c)

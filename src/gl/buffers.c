@@ -85,7 +85,7 @@ int buffer_target(GLenum target) {
 }
 
 static void rebind_real_buff_arrays_vao(glvao_t *vao, int old_buffer, int new_buffer) {
-    for (int j = 0; j < hardext.maxvattrib; j++) {
+    for (int j = 0; j < VAO_VATTRIB; j++) {
         if (vao->vertexattrib[j].real_buffer == old_buffer) {
             vao->vertexattrib[j].real_buffer = new_buffer;
         }
@@ -232,7 +232,7 @@ void APIENTRY_GL4ES gl4es_glBufferData(GLenum target, GLsizeiptr size, const GLv
             for (khint_t k = kh_begin(vaos); k != kh_end(vaos); ++k) {
                 if (!kh_exist(vaos, k)) continue;
                 glvao_t *vao = kh_value(vaos, k);
-                for (int i = 0; i < hardext.maxvattrib; ++i) {
+                for (int i = 0; i < VAO_VATTRIB; ++i) {
                     vertexattrib_t *v = &vao->vertexattrib[i];
                     if (v->buffer == buff) {
                         v->real_buffer = v->buffer->real_buffer;
@@ -240,7 +240,7 @@ void APIENTRY_GL4ES gl4es_glBufferData(GLenum target, GLsizeiptr size, const GLv
                 }
             }
         } else {
-            for (int i = 0; i < hardext.maxvattrib; ++i) {
+            for (int i = 0; i < VAO_VATTRIB; ++i) {
                 vertexattrib_t *v = &glstate->vao->vertexattrib[i];
                 if (v->buffer == buff) {
                     v->real_buffer = v->buffer->real_buffer;
@@ -297,7 +297,7 @@ void APIENTRY_GL4ES gl4es_glNamedBufferData(GLuint buffer, GLsizeiptr size, cons
             for (khint_t k = kh_begin(vaos); k != kh_end(vaos); ++k) {
                 if (!kh_exist(vaos, k)) continue;
                 glvao_t *vao = kh_value(vaos, k);
-                for (int i = 0; i < hardext.maxvattrib; ++i) {
+                for (int i = 0; i < VAO_VATTRIB; ++i) {
                     vertexattrib_t *v = &vao->vertexattrib[i];
                     if (v->buffer == buff) {
                         v->real_buffer = v->buffer->real_buffer;
@@ -305,7 +305,7 @@ void APIENTRY_GL4ES gl4es_glNamedBufferData(GLuint buffer, GLsizeiptr size, cons
                 }
             }
         } else {
-            for (int i = 0; i < hardext.maxvattrib; ++i) {
+            for (int i = 0; i < VAO_VATTRIB; ++i) {
                 vertexattrib_t *v = &glstate->vao->vertexattrib[i];
                 if (v->buffer == buff) {
                     v->real_buffer = v->buffer->real_buffer;
@@ -403,7 +403,7 @@ void APIENTRY_GL4ES gl4es_glDeleteBuffers(GLsizei n, const GLuint * buffers) {
                                 if (vao->elements == buff) vao->elements = NULL;
                                 if (vao->pack == buff) vao->pack = NULL;
                                 if (vao->unpack == buff) vao->unpack = NULL;
-                                for (int j = 0; j < hardext.maxvattrib; j++) {
+                                for (int j = 0; j < VAO_VATTRIB; j++) {
                                     if (vao->vertexattrib[j].buffer == buff) {
                                         vao->vertexattrib[j].buffer = NULL;
                                         vao->vertexattrib[j].real_buffer = 0;
@@ -416,7 +416,7 @@ void APIENTRY_GL4ES gl4es_glDeleteBuffers(GLsizei n, const GLuint * buffers) {
                             if (glstate->vao->elements == buff) glstate->vao->elements = NULL;
                             if (glstate->vao->pack == buff) glstate->vao->pack = NULL;
                             if (glstate->vao->unpack == buff) glstate->vao->unpack = NULL;
-                            for (int j = 0; j < hardext.maxvattrib; j++) {
+                            for (int j = 0; j < VAO_VATTRIB; j++) {
                                 if (glstate->vao->vertexattrib[j].buffer == buff) {
                                     glstate->vao->vertexattrib[j].buffer = NULL;
                                     glstate->vao->vertexattrib[j].real_buffer = 0;
@@ -799,15 +799,23 @@ void realize_bufferIndex()
 void deleteSingleBuffer(GLuint buffer) {
    LOAD_GLES(glDeleteBuffers);
    if(glstate->bind_buffer.index == buffer) glstate->bind_buffer.index = 0;
-   else if(glstate->bind_buffer.want_index == buffer) glstate->bind_buffer.want_index = 0;
-   else if(glstate->bind_buffer.array == buffer) glstate->bind_buffer.array = 0;
+   if(glstate->bind_buffer.want_index == buffer) glstate->bind_buffer.want_index = 0;
+   if(glstate->bind_buffer.array == buffer) glstate->bind_buffer.array = 0;
    gles_glDeleteBuffers(1, &buffer);
+   // the driver detached it from the arrays, and may give its name to the next buffer: have realize_glenv set them again
+   for (int i=0; i<MAX_VATTRIB; i++) {
+       vertexattrib_t *v = &glstate->gleshard->vertexattrib[i];
+       if(v->real_buffer == buffer) {
+           v->size = 0;
+           v->real_buffer = 0;
+           v->real_pointer = v->pointer = NULL;
+           v->buffer = NULL;
+       }
+   }
 }
 
 void unboundBuffers()
 {
-    if(!glstate->bind_buffer.used)
-        return;
     LOAD_GLES(glBindBuffer);
     if(glstate->bind_buffer.array) {
         glstate->bind_buffer.array = 0;
@@ -988,7 +996,7 @@ void VaoSharedClear(glvao_t *vao) {
 
 void VaoInit(glvao_t *vao) {
     memset(vao, 0, sizeof(glvao_t));
-    for (int i=0; i<hardext.maxvattrib; i++) {
+    for (int i=0; i<VAO_VATTRIB; i++) {
         vao->vertexattrib[i].size = 4;
         vao->vertexattrib[i].type = GL_FLOAT;
     }

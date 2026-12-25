@@ -1,6 +1,7 @@
 #include "../glx/hardext.h"
 #include "array.h"
 #include "debug.h"
+#include "drawdebug.h"
 #include "enum_info.h"
 #include "fpe_shader.h"
 #include "glcase.h"
@@ -41,6 +42,42 @@ void free_scratch(scratch_t* scratch) {
 void fpe_Init(glstate_t *glstate) {
     // initialize cache
     glstate->fpe_cache = fpe_NewCache();
+}
+
+// The programs realize_glenv found for the last fpe_state it saw, so a draw does not filter the state and look it up
+// again. The key is the unfiltered state, and the app's program (NULL for fixed pipeline).
+#define FPE_MEMO_SIZE 64    // power of 2
+typedef struct fpe_memo_s {
+    fpe_state_t     state;
+    program_t       *owner;
+    void            *found;     // fpe_fpe_t for fixed pipeline, or else the program_t to draw with
+    unsigned int    gen;
+} fpe_memo_t;
+static unsigned int fpe_memo_gen = 1;
+
+void fpe_ForgetPrograms(void) {
+    ++fpe_memo_gen;
+}
+
+static fpe_memo_t *fpe_Memo(program_t *owner) {
+    if(!glstate->fpe_memo) {
+        glstate->fpe_memo = (fpe_memo_t*)calloc(FPE_MEMO_SIZE, sizeof(fpe_memo_t));
+        if(!glstate->fpe_memo)
+            return NULL;
+    }
+    const uint64_t h = fpe_HashState(glstate->fpe_state) + ((uintptr_t)owner>>6);
+    fpe_memo_t *memo = &glstate->fpe_memo[h&(FPE_MEMO_SIZE-1)];
+    if(memo->found && (memo->gen!=fpe_memo_gen || memo->owner!=owner || memcmp(&memo->state, glstate->fpe_state, sizeof(fpe_state_t))))
+        memo->found = NULL;
+    return memo;
+}
+
+static void fpe_Remember(fpe_memo_t *memo, program_t *owner, void *found) {
+    if(!memo) return;
+    memcpy(&memo->state, glstate->fpe_state, sizeof(fpe_state_t));
+    memo->owner = owner;
+    memo->found = found;
+    memo->gen = fpe_memo_gen;
 }
 
 void fpe_Dispose(glstate_t *glstate) {
@@ -87,6 +124,7 @@ void APIENTRY_GL4ES fpe_ReleventState_DefaultVertex(fpe_state_t *dest, fpe_state
             dest->texture[i].texmat = 0;
             dest->texture[i].texformat = 0;
             dest->texture[i].texadjust = 0;
+            dest->texture[i].texborder_s = dest->texture[i].texborder_t = 0;
             dest->texgen[i].texgen_s = 0;
             dest->texgen[i].texgen_s_mode = 0;
             dest->texgen[i].texgen_t = 0;
@@ -106,6 +144,7 @@ void APIENTRY_GL4ES fpe_ReleventState_DefaultVertex(fpe_state_t *dest, fpe_state
                 dest->texgen[i].texgen_r_mode = 0;
             if (dest->texgen[i].texgen_q==0)
                 dest->texgen[i].texgen_q_mode = 0;
+            dest->texture[i].texborder_s = dest->texture[i].texborder_t = 0;    // the fragment shader is the game's own
         }
         if((dest->texenv[i].texenv < FPE_COMBINE) || (dest->texture[i].textype==0)) {
             dest->texcombine[i] = 0;
@@ -197,6 +236,7 @@ void APIENTRY_GL4ES fpe_ReleventState(fpe_state_t *dest, fpe_state_t *src, int f
             dest->texture[i].texmat = 0;
             dest->texture[i].texformat = 0;
             dest->texture[i].texadjust = 0;
+            dest->texture[i].texborder_s = dest->texture[i].texborder_t = 0;
             dest->texgen[i].texgen_s = 0;
             dest->texgen[i].texgen_s_mode = 0;
             dest->texgen[i].texgen_t = 0;
@@ -265,6 +305,7 @@ void APIENTRY_GL4ES fpe_ReleventState(fpe_state_t *dest, fpe_state_t *src, int f
         for(int i=0; i<MAX_TEX; ++i) {
             dest->texture[i].texmat = 0;
             dest->texture[i].texadjust = 0;
+            dest->texture[i].texborder_s = dest->texture[i].texborder_t = 0;
             dest->texture[i].textype = 0;
         }
         dest->colorsum = 0;
@@ -286,6 +327,26 @@ void APIENTRY_GL4ES fpe_ReleventState(fpe_state_t *dest, fpe_state_t *src, int f
         dest->blendeqrgb = 0;
         dest->blendeqalpha = 0;
     }
+}
+
+// The fixed-function fragment state behind a program that has only a vertex shader
+static void fpe_ReleventState_DefaultFragment(fpe_state_t *dest, fpe_state_t *src, shaderconv_need_t* need)
+{
+    fpe_state_t state = *src;
+    state.lighting = 0;
+    state.normalize = state.rescaling = 0;
+    state.point = 0;
+    state.vertex_prg_enable = state.fragment_prg_enable = 0;
+    state.fog = state.fog && need->need_fogcoord;
+    if(state.fog) state.fogsource = FPE_FOG_SRC_COORD;
+    memset(state.texgen, 0, sizeof(state.texgen));
+    for (int i=0; i<MAX_TEX; i++) {
+        state.texture[i].texmat = 0;
+        state.texture[i].texadjust = 0;
+        if(!(need->need_texs&(1<<i)))
+            state.texture[i].textype = 0;
+    }
+    fpe_ReleventState(dest, &state, 1);
 }
 
 int APIENTRY_GL4ES fpe_IsEmpty(fpe_state_t *state) {
@@ -389,6 +450,11 @@ void APIENTRY_GL4ES fpe_oldprogram(fpe_state_t* state) {
 void APIENTRY_GL4ES fpe_program(int ispoint) {
     glstate->fpe_state->point = ispoint;
     glstate->fpe_state->fogvertex = globals4es.vertexfog && glstate->fog_hint!=GL_NICEST;
+    fpe_memo_t *memo = fpe_Memo(NULL);
+    if(memo && memo->found) {
+        glstate->fpe = (fpe_fpe_t*)memo->found;
+        return;
+    }
     fpe_state_t state;
     fpe_ReleventState(&state, glstate->fpe_state, 1);
     if(glstate->fpe==NULL || memcmp(&glstate->fpe->state, &state, sizeof(fpe_state_t))) {
@@ -459,6 +525,8 @@ void APIENTRY_GL4ES fpe_program(int ispoint) {
         // all done
         DBG(printf("%s FPE shader : %d(%p)\n", from_psa?"Using Precomp":"Creating", glstate->fpe->prog, glstate->fpe->glprogram);)
     }
+    if(glstate->fpe->glprogram)
+        fpe_Remember(memo, NULL, glstate->fpe);
 }
 
 program_t* APIENTRY_GL4ES fpe_CustomShader(program_t* glprogram, fpe_state_t* state)
@@ -479,7 +547,8 @@ program_t* APIENTRY_GL4ES fpe_CustomShader(program_t* glprogram, fpe_state_t* st
             return glprogram;   // fallback to non-customized custom program..
         }
         fpe->frag = gl4es_glCreateShader(GL_FRAGMENT_SHADER);
-        gl4es_glShaderSource(fpe->frag, 1, fpe_CustomFragmentShader(glprogram->last_frag->source, state), NULL);
+        gl4es_glShaderSource(fpe->frag, 1, glprogram->default_fragment ? fpe_FragmentShader(glprogram->default_need, state)
+            : fpe_CustomFragmentShader(glprogram->last_frag->source, state), NULL);
         gl4es_glCompileShader(fpe->frag);
         gl4es_glGetShaderiv(fpe->frag, GL_COMPILE_STATUS, &status);
         if(status!=GL_TRUE) {
@@ -616,7 +685,6 @@ program_t* APIENTRY_GL4ES fpe_CustomShader_DefaultVertex(program_t* glprogram, f
 }
 
 void APIENTRY_GL4ES fpe_SyncUniforms(uniformcache_t *cache, program_t* glprogram) {
-    //TODO: Optimize this...
     khash_t(uniformlist) *uniforms = glprogram->uniform;
     uniform_t *m;
     khint_t k;
@@ -625,37 +693,11 @@ void APIENTRY_GL4ES fpe_SyncUniforms(uniformcache_t *cache, program_t* glprogram
     kh_foreach(uniforms, k, m,
         if(m->parent_size) {
             DBG(++cnt;)
-            switch(m->type) {
-                case GL_FLOAT:
-                case GL_FLOAT_VEC2:
-                case GL_FLOAT_VEC3:
-                case GL_FLOAT_VEC4:
-                    GoUniformfv(glprogram, m->id, n_uniform(m->type), 1, (GLfloat*)((uintptr_t)cache->cache+m->parent_offs));
-                    break;
-                case GL_SAMPLER_2D:
-                case GL_SAMPLER_CUBE:
-                case GL_INT:
-                case GL_INT_VEC2:
-                case GL_INT_VEC3:
-                case GL_INT_VEC4:
-                case GL_BOOL:
-                case GL_BOOL_VEC2:
-                case GL_BOOL_VEC3:
-                case GL_BOOL_VEC4:
-                    GoUniformiv(glprogram, m->id, n_uniform(m->type), 1, (GLint*)((uintptr_t)cache->cache+m->parent_offs));
-                    break;
-                case GL_FLOAT_MAT2:
-                    GoUniformMatrix2fv(glprogram, m->id, 1, false, (GLfloat*)((uintptr_t)cache->cache+m->parent_offs));
-                    break;
-                case GL_FLOAT_MAT3:
-                    GoUniformMatrix3fv(glprogram, m->id, 1, false, (GLfloat*)((uintptr_t)cache->cache+m->parent_offs));
-                    break;
-                case GL_FLOAT_MAT4:
-                    GoUniformMatrix4fv(glprogram, m->id, 1, false, (GLfloat*)((uintptr_t)cache->cache+m->parent_offs));
-                    break;
-                default:
-                    printf("LIBGL: Warning, sync uniform on father/son program with unknown uniform type %s\n", PrintEnum(m->type));
-            }
+            const int n = uniformsize(m->type)/sizeof(GLfloat);
+            if(n)
+                SetUniformValue(glprogram, m, (char*)cache->cache+m->parent_offs, n);
+            else
+                printf("LIBGL: Warning, sync uniform on father/son program with unknown uniform type %s\n", PrintEnum(m->type));
         }
     );
     DBG(printf("Uniform sync'd with %d and father (%d uniforms)\n", glprogram->id, cnt);)
@@ -861,7 +903,7 @@ void APIENTRY_GL4ES fpe_glDrawArrays(GLenum mode, GLint first, GLsizei count) {
     scratch_t scratch = {0};
     realize_glenv(mode==GL_POINTS, first, count, 0, NULL, &scratch);
     LOAD_GLES(glDrawArrays);
-    if(!fpe_linestrip_by_elements(mode, first, count))
+    if(!DRAW_DEBUG_HANDLED(mode, first, count, 0, NULL, NULL) && !fpe_linestrip_by_elements(mode, first, count))
         gles_glDrawArrays(mode, first, count);
     free_scratch(&scratch);
 }
@@ -872,6 +914,9 @@ void APIENTRY_GL4ES fpe_glDrawElements(GLenum mode, GLsizei count, GLenum type, 
     realize_glenv(mode==GL_POINTS, 0, count, type, indices, &scratch);
     LOAD_GLES(glDrawElements);
     int use_vbo = 0;
+#ifdef DRAW_DEBUG
+    const GLvoid *client_indices = indices;
+#endif
     if(glstate->vao->elements && glstate->vao->elements->real_buffer && indices>=glstate->vao->elements->data && indices<=((void*)((char*)glstate->vao->elements->data+glstate->vao->elements->size))) {
         use_vbo = 1;
         bindBuffer(GL_ELEMENT_ARRAY_BUFFER, glstate->vao->elements->real_buffer);
@@ -879,7 +924,8 @@ void APIENTRY_GL4ES fpe_glDrawElements(GLenum mode, GLsizei count, GLenum type, 
         DBG(printf("Using VBO %d for indices\n", glstate->vao->elements->real_buffer);)
     }
     realize_bufferIndex();
-    gles_glDrawElements(mode, count, type, indices);
+    if(!DRAW_DEBUG_HANDLED(mode, 0, count, type, indices, client_indices))
+        gles_glDrawElements(mode, count, type, indices);
     if(use_vbo)
         wantBufferIndex(0);
     free_scratch(&scratch);
@@ -894,11 +940,14 @@ void APIENTRY_GL4ES fpe_glDrawArraysInstanced(GLenum mode, GLint first, GLsizei 
     program_t *glprogram = glstate->gleshard->glprogram;
     for (GLint id=0; id<primcount; ++id) {
         GoUniformiv(glprogram, glprogram->builtin_instanceID, 1, 1, &id);
+        if(glprogram->uniform_ndirty)
+            flushUniforms(glprogram);
         for(int i=0; i<hardext.maxvattrib; i++) 
         if(glprogram->va_size[i])   // only check used VA...
         {
-            vertexattrib_t *w = &glstate->vao->vertexattrib[i];
+            vertexattrib_t *w = &glstate->vao->vertexattrib[glprogram->va_slot[i]];
             if(w->divisor && w->enabled) {
+                tmp[0] = tmp[1] = tmp[2] = 0.0f; tmp[3] = 1.0f;
                 char* current = (char*)((uintptr_t)w->pointer + ((w->buffer)?(uintptr_t)w->buffer->data:0));
                 int stride=w->stride;
                 if(!stride) stride=gl_sizeof(w->type)*w->size;
@@ -956,11 +1005,14 @@ void APIENTRY_GL4ES fpe_glDrawElementsInstanced(GLenum mode, GLsizei count, GLen
     //realize_bufferIndex();    // not useful here
     for (GLint id=0; id<primcount; ++id) {
         GoUniformiv(glprogram, glprogram->builtin_instanceID, 1, 1, &id);
+        if(glprogram->uniform_ndirty)
+            flushUniforms(glprogram);
         for(int i=0; i<hardext.maxvattrib; i++) 
         if(glprogram->va_size[i])   // only check used VA...
         {
-            vertexattrib_t *w = &glstate->vao->vertexattrib[i];
+            vertexattrib_t *w = &glstate->vao->vertexattrib[glprogram->va_slot[i]];
             if(w->divisor && w->enabled) {
+                tmp[0] = tmp[1] = tmp[2] = 0.0f; tmp[3] = 1.0f;
                 char* current = (char*)((uintptr_t)w->pointer + ((w->buffer)?(uintptr_t)w->buffer->data:0));
                 int stride=w->stride;
                 if(!stride) stride=gl_sizeof(w->type)*w->size;
@@ -1106,10 +1158,13 @@ void realize_glenv(int ispoint, int first, int count, GLenum type, const void* i
     LOAD_GLES2(glVertexAttrib4fv);
     LOAD_GLES2(glUseProgram);
     // update texture state for fpe only
-    if(glstate->fpe_bound_changed && !glstate->glsl->program) {
+    int is_program = gl4es_glIsProgram(glstate->glsl->program);    // the current program may have been deleted, its struct with it
+    int default_fragment = is_program && glstate->glsl->glprogram->default_fragment;
+    if(glstate->fpe_bound_changed && (!is_program || default_fragment)) {
         for(int i=0; i<glstate->fpe_bound_changed; i++) {
             glstate->fpe_state->texture[i].texformat = 0;
             glstate->fpe_state->texture[i].texadjust = 0;
+            glstate->fpe_state->texture[i].texborder_s = glstate->fpe_state->texture[i].texborder_t = 0;
             // disable texture unit, in that case (binded texture iconsts not valid)
             glstate->fpe_state->texture[i].textype = 0;
             int texunit = fpe_gettexture(i);
@@ -1131,17 +1186,30 @@ void realize_glenv(int ispoint, int first, int count, GLenum type, const void* i
                 glstate->fpe_state->texture[i].texadjust = tex->adjust;
                 if(texunit==ENABLED_TEXTURE_RECTANGLE) glstate->fpe_state->texture[i].texadjust = 1;
                 glstate->fpe_state->texture[i].textype = fmt;
+                if(fmt==FPE_TEX_2D) {
+                    const glsampler_t *sampler = glstate->samplers.sampler[i]?glstate->samplers.sampler[i]:&tex->sampler;
+                    glstate->fpe_state->texture[i].texborder_s = sampler->wrap_s==GL_CLAMP_TO_BORDER;
+                    glstate->fpe_state->texture[i].texborder_t = sampler->wrap_t==GL_CLAMP_TO_BORDER;
+                }
             }
         }
         glstate->fpe_bound_changed = 0;
     }
     // activate program if needed
-    if(gl4es_glIsProgram(glstate->glsl->program)) {
+    if(is_program) {
         // but first, check if some fixedpipeline state (like GL_ALPHA_TEST) need to alter the original program
-        fpe_state_t state;
-        fpe_ReleventState(&state, glstate->fpe_state, 0);
         GLuint program = glstate->glsl->program;
         program_t *glprogram = glstate->glsl->glprogram;
+        fpe_memo_t *memo = fpe_Memo(glprogram);
+        if(memo && memo->found) {
+            glprogram = (program_t*)memo->found;
+            program = glprogram->id;
+        } else {
+        fpe_state_t state;
+        if(default_fragment)
+            fpe_ReleventState_DefaultFragment(&state, glstate->fpe_state, glstate->glsl->glprogram->default_need);
+        else
+            fpe_ReleventState(&state, glstate->fpe_state, 0);
         if(glprogram->default_vertex) {
             fpe_state_t vertex_state;
             fpe_ReleventState_DefaultVertex(&vertex_state, glstate->fpe_state, glprogram->default_need);
@@ -1149,7 +1217,7 @@ void realize_glenv(int ispoint, int first, int count, GLenum type, const void* i
                 glprogram->fpe_cache = fpe_NewCache();
             glprogram = fpe_CustomShader_DefaultVertex(glprogram, &vertex_state);    // fetch from cache if exist or create it
             program = glprogram->id;
-        } else if(!fpe_IsEmpty(&state))
+        } else if(default_fragment || !fpe_IsEmpty(&state))
         {
             // need to create a new program for that...
             DBG(printf("GLSL program %d need customization => ", program);)
@@ -1158,6 +1226,8 @@ void realize_glenv(int ispoint, int first, int count, GLenum type, const void* i
             glprogram = fpe_CustomShader(glprogram, &state);    // fetch from cache if exist or create it
             program = glprogram->id;
             DBG(printf("%d\n", program);)
+        }
+        fpe_Remember(memo, glstate->glsl->glprogram, glprogram);
         }
         if(glstate->gleshard->program != program)
         {
@@ -1169,8 +1239,10 @@ void realize_glenv(int ispoint, int first, int count, GLenum type, const void* i
             }
         }
         // synchronize uniforms with parent!
-        if(glprogram != glstate->glsl->glprogram)
+        if(glprogram != glstate->glsl->glprogram && glprogram->uniform_synced != glstate->glsl->glprogram->uniform_gen) {
             fpe_SyncUniforms(&glstate->glsl->glprogram->cache, glprogram);
+            glprogram->uniform_synced = glstate->glsl->glprogram->uniform_gen;
+        }
     } else {
         fpe_program(ispoint);
         if(glstate->gleshard->program != glstate->fpe->prog)
@@ -1185,15 +1257,14 @@ void realize_glenv(int ispoint, int first, int count, GLenum type, const void* i
     }
     program_t *glprogram = glstate->gleshard->glprogram;
     // Texture Unit managements
-    int need_hackfbo = 0;
-    int tu_idx = 0;
-    while(tu_idx<MAX_TEX && glprogram->texunits[tu_idx].type) {
-        // grab the uniform value
-        glprogram->texunits[tu_idx].req_tu = GetUniformi(glprogram, glprogram->texunits[tu_idx].id);
-        glprogram->texunits[tu_idx].act_tu = glprogram->texunits[tu_idx].req_tu;
-        ++tu_idx;
-    }
     if(globals4es.fbounbind && glstate->fbo.current_fb->id) {
+        int tu_idx = 0;
+        while(tu_idx<MAX_TEX && glprogram->texunits[tu_idx].type) {
+            // grab the uniform value
+            glprogram->texunits[tu_idx].req_tu = GetUniformi(glprogram, glprogram->texunits[tu_idx].id);
+            glprogram->texunits[tu_idx].act_tu = glprogram->texunits[tu_idx].req_tu;
+            ++tu_idx;
+        }
         // check if need to unbind/bind fbo because texture is both attached and used
         tu_idx = 0;
         int need = 0;
@@ -1216,41 +1287,46 @@ void realize_glenv(int ispoint, int first, int count, GLenum type, const void* i
             //gles_glFramebufferTexture2D(GL_FRAMEBUFFER, tex->binded_attachment, GL_TEXTURE_2D, tex->glname, 0);
         }
     }
+    // most programs have few of the builtin uniforms
+    #define SETF(P, L, S, C, V) do { if((L)!=-1) GoUniformfv(P, L, S, C, V); } while(0)
+    #define SETI(P, L, S, C, V) do { if((L)!=-1) GoUniformiv(P, L, S, C, V); } while(0)
+    #define SETM3(P, L, C, T, V) do { if((L)!=-1) GoUniformMatrix3fv(P, L, C, T, V); } while(0)
+    #define SETM4(P, L, C, T, V) do { if((L)!=-1) GoUniformMatrix4fv(P, L, C, T, V); } while(0)
     // setup fixed pipeline builtin matrix uniform if needed
     if(glprogram->has_builtin_matrix)
     {
         if(glprogram->builtin_matrix[MAT_MVP]!=-1 || glprogram->builtin_matrix[MAT_MVP_I]!=-1
             || glprogram->builtin_matrix[MAT_MVP_T]!=-1 || glprogram->builtin_matrix[MAT_MVP_IT]!=-1)
         {
-            GoUniformMatrix4fv(glprogram, glprogram->builtin_matrix[MAT_MVP], 1, GL_FALSE, getMVPMat());
-            GoUniformMatrix4fv(glprogram, glprogram->builtin_matrix[MAT_MVP_T], 1, GL_TRUE, getMVPMat());
+            SETM4(glprogram, glprogram->builtin_matrix[MAT_MVP], 1, GL_FALSE, getMVPMat());
+            SETM4(glprogram, glprogram->builtin_matrix[MAT_MVP_T], 1, GL_TRUE, getMVPMat());
             if(glprogram->builtin_matrix[MAT_MVP_I]!=-1 || glprogram->builtin_matrix[MAT_MVP_IT]!=-1) {
                 GLfloat invmat[16];
                 matrix_inverse(getMVPMat(), invmat);
-                GoUniformMatrix4fv(glprogram, glprogram->builtin_matrix[MAT_MVP_I], 1, GL_FALSE, invmat);
-                GoUniformMatrix4fv(glprogram, glprogram->builtin_matrix[MAT_MVP_IT], 1, GL_TRUE, invmat);
+                SETM4(glprogram, glprogram->builtin_matrix[MAT_MVP_I], 1, GL_FALSE, invmat);
+                SETM4(glprogram, glprogram->builtin_matrix[MAT_MVP_IT], 1, GL_TRUE, invmat);
             }
         }
         if(glprogram->builtin_matrix[MAT_MV]!=-1 || glprogram->builtin_matrix[MAT_MV_I]!=-1
             || glprogram->builtin_matrix[MAT_MV_T]!=-1 || glprogram->builtin_matrix[MAT_MV_IT]!=-1)
         {
-            GoUniformMatrix4fv(glprogram, glprogram->builtin_matrix[MAT_MV], 1, GL_FALSE, getMVMat());
-            GoUniformMatrix4fv(glprogram, glprogram->builtin_matrix[MAT_MV_T], 1, GL_TRUE, getMVMat());
+            SETM4(glprogram, glprogram->builtin_matrix[MAT_MV], 1, GL_FALSE, getMVMat());
+            SETM4(glprogram, glprogram->builtin_matrix[MAT_MV_T], 1, GL_TRUE, getMVMat());
             if(glprogram->builtin_matrix[MAT_MV_I]!=-1 || glprogram->builtin_matrix[MAT_MV_IT]!=-1) {
-                GoUniformMatrix4fv(glprogram, glprogram->builtin_matrix[MAT_MV_I], 1, GL_FALSE, getInvMVMat());
-                GoUniformMatrix4fv(glprogram, glprogram->builtin_matrix[MAT_MV_IT], 1, GL_TRUE, getInvMVMat());
+                SETM4(glprogram, glprogram->builtin_matrix[MAT_MV_I], 1, GL_FALSE, getInvMVMat());
+                SETM4(glprogram, glprogram->builtin_matrix[MAT_MV_IT], 1, GL_TRUE, getInvMVMat());
             }
         }
         if(glprogram->builtin_matrix[MAT_P]!=-1 || glprogram->builtin_matrix[MAT_P_I]!=-1
             || glprogram->builtin_matrix[MAT_P_T]!=-1 || glprogram->builtin_matrix[MAT_P_IT]!=-1)
         {
-            GoUniformMatrix4fv(glprogram, glprogram->builtin_matrix[MAT_P], 1, GL_FALSE, getPMat());
-            GoUniformMatrix4fv(glprogram, glprogram->builtin_matrix[MAT_P_T], 1, GL_TRUE, getPMat());
+            SETM4(glprogram, glprogram->builtin_matrix[MAT_P], 1, GL_FALSE, getPMat());
+            SETM4(glprogram, glprogram->builtin_matrix[MAT_P_T], 1, GL_TRUE, getPMat());
             if(glprogram->builtin_matrix[MAT_P_I]!=-1 || glprogram->builtin_matrix[MAT_P_IT]!=-1) {
                 GLfloat invmat[16];
                 matrix_inverse(getPMat(), invmat);
-                GoUniformMatrix4fv(glprogram, glprogram->builtin_matrix[MAT_P_I], 1, GL_FALSE, invmat);
-                GoUniformMatrix4fv(glprogram, glprogram->builtin_matrix[MAT_P_IT], 1, GL_TRUE, invmat);
+                SETM4(glprogram, glprogram->builtin_matrix[MAT_P_I], 1, GL_FALSE, invmat);
+                SETM4(glprogram, glprogram->builtin_matrix[MAT_P_IT], 1, GL_TRUE, invmat);
             }
         }
         //Normal matrix (mat3 version of transpose(inverse(gl_ModelViewMatrix)))
@@ -1259,33 +1335,33 @@ void realize_glenv(int ispoint, int first, int count, GLenum type, const void* i
             if(glprogram->builtin_normalrescale!=-1 && !glstate->fpe_state->rescaling)
             {
                 float tmp = 1.0f;
-                GoUniformfv(glprogram, glprogram->builtin_normalrescale, 1, 1, &tmp);
+                SETF(glprogram, glprogram->builtin_normalrescale, 1, 1, &tmp);
             }
             if(glprogram->builtin_matrix[MAT_N]!=-1)
             {
-                GoUniformMatrix3fv(glprogram, glprogram->builtin_matrix[MAT_N], 1, GL_FALSE, getNormalMat());
+                SETM3(glprogram, glprogram->builtin_matrix[MAT_N], 1, GL_FALSE, getNormalMat());
             }
             if((glprogram->builtin_normalrescale!=-1 && glstate->fpe_state->rescaling))
             {
                 if(glprogram->builtin_normalrescale!=-1) {
                     const float *invmat = getInvMVMat();
                     float tmp = 1.0f/sqrtf(invmat[3*4+1]*invmat[3*4+1]+invmat[3*4+2]*invmat[3*4+2]+invmat[3*4+3]*invmat[3*4+3]);
-                    GoUniformfv(glprogram, glprogram->builtin_normalrescale, 1, 1, &tmp);
+                    SETF(glprogram, glprogram->builtin_normalrescale, 1, 1, &tmp);
                 }
             }
         }
         //Texture matrices
-        for (int i=0; i<MAX_TEX; i++) {
+        for (int i=0; glprogram->texmat_mask>>i; i++) {
             if(glprogram->builtin_matrix[MAT_T0+i*4]!=-1 || glprogram->builtin_matrix[MAT_T0_I+i*4]!=-1
                 || glprogram->builtin_matrix[MAT_T0_T+i*4]!=-1 || glprogram->builtin_matrix[MAT_T0_IT+i*4]!=-1)
             {
-                GoUniformMatrix4fv(glprogram, glprogram->builtin_matrix[MAT_T0+i*4], 1, GL_FALSE, getTexMat(i));
-                GoUniformMatrix4fv(glprogram, glprogram->builtin_matrix[MAT_T0_T+i*4], 1, GL_TRUE, getTexMat(i));
+                SETM4(glprogram, glprogram->builtin_matrix[MAT_T0+i*4], 1, GL_FALSE, getTexMat(i));
+                SETM4(glprogram, glprogram->builtin_matrix[MAT_T0_T+i*4], 1, GL_TRUE, getTexMat(i));
                 if(glprogram->builtin_matrix[MAT_T0_I+i*4]!=-1 || glprogram->builtin_matrix[MAT_T0_IT+i*4]!=-1) {
                     GLfloat invmat[16];
                     matrix_inverse(getTexMat(i), invmat);
-                    GoUniformMatrix4fv(glprogram, glprogram->builtin_matrix[MAT_T0_I+i*4], 1, GL_FALSE, invmat);
-                    GoUniformMatrix4fv(glprogram, glprogram->builtin_matrix[MAT_T0_IT+i*4], 1, GL_TRUE, invmat);
+                    SETM4(glprogram, glprogram->builtin_matrix[MAT_T0_I+i*4], 1, GL_FALSE, invmat);
+                    SETM4(glprogram, glprogram->builtin_matrix[MAT_T0_IT+i*4], 1, GL_TRUE, invmat);
                 }
             }
         }
@@ -1295,10 +1371,10 @@ void realize_glenv(int ispoint, int first, int count, GLenum type, const void* i
     {
         for (int i=0; i<MAX_LIGHT; i++) {
             if(glprogram->builtin_lights[i].has) {
-               GoUniformfv(glprogram, glprogram->builtin_lights[i].ambient, 4, 1, glstate->light.lights[i].ambient);
-               GoUniformfv(glprogram, glprogram->builtin_lights[i].diffuse, 4, 1, glstate->light.lights[i].diffuse);
-               GoUniformfv(glprogram, glprogram->builtin_lights[i].specular, 4, 1, glstate->light.lights[i].specular);
-               GoUniformfv(glprogram, glprogram->builtin_lights[i].position, 4, 1, glstate->light.lights[i].position);
+               SETF(glprogram, glprogram->builtin_lights[i].ambient, 4, 1, glstate->light.lights[i].ambient);
+               SETF(glprogram, glprogram->builtin_lights[i].diffuse, 4, 1, glstate->light.lights[i].diffuse);
+               SETF(glprogram, glprogram->builtin_lights[i].specular, 4, 1, glstate->light.lights[i].specular);
+               SETF(glprogram, glprogram->builtin_lights[i].position, 4, 1, glstate->light.lights[i].position);
                if(glprogram->builtin_lights[i].halfVector!=-1) { // not sure of this, isn't gl_Vertex need to be used at some point?
                 GLfloat tmp[4];
                 memcpy(tmp, glstate->light.lights[i].position, 4*sizeof(GLfloat));
@@ -1307,141 +1383,142 @@ void realize_glenv(int ispoint, int first, int count, GLenum type, const void* i
                     tmp[2]+=1.f;
                     vector4_normalize(tmp);
                 }
-                GoUniformfv(glprogram, glprogram->builtin_lights[i].halfVector, 4, 1, tmp);
+                SETF(glprogram, glprogram->builtin_lights[i].halfVector, 4, 1, tmp);
                }
-               GoUniformfv(glprogram, glprogram->builtin_lights[i].spotDirection, 3, 1, glstate->light.lights[i].spotDirection);
-               GoUniformfv(glprogram, glprogram->builtin_lights[i].spotExponent, 1, 1, &glstate->light.lights[i].spotExponent);
-               GoUniformfv(glprogram, glprogram->builtin_lights[i].spotCutoff, 1, 1, &glstate->light.lights[i].spotCutoff);
-               if(!memcmp(&glprogram->builtin_lights[i].oldspotCutoff, &glstate->light.lights[i].spotCutoff, sizeof(GLfloat)))
+               SETF(glprogram, glprogram->builtin_lights[i].spotDirection, 3, 1, glstate->light.lights[i].spotDirection);
+               SETF(glprogram, glprogram->builtin_lights[i].spotExponent, 1, 1, &glstate->light.lights[i].spotExponent);
+               SETF(glprogram, glprogram->builtin_lights[i].spotCutoff, 1, 1, &glstate->light.lights[i].spotCutoff);
+               if(memcmp(&glprogram->builtin_lights[i].oldspotCutoff, &glstate->light.lights[i].spotCutoff, sizeof(GLfloat)))
                {
                     memcpy(&glprogram->builtin_lights[i].oldspotCutoff, &glstate->light.lights[i].spotCutoff, sizeof(GLfloat));
                     glprogram->builtin_lights[i].oldspotCosCutoff = cosf(glstate->light.lights[i].spotCutoff*3.1415926535f/180.0f);
                }
-               GoUniformfv(glprogram, glprogram->builtin_lights[i].spotCosCutoff, 1, 1, &glprogram->builtin_lights[i].oldspotCosCutoff);
-               GoUniformfv(glprogram, glprogram->builtin_lights[i].constantAttenuation, 1, 1, &glstate->light.lights[i].constantAttenuation);
-               GoUniformfv(glprogram, glprogram->builtin_lights[i].linearAttenuation, 1, 1, &glstate->light.lights[i].linearAttenuation);
-               GoUniformfv(glprogram, glprogram->builtin_lights[i].quadraticAttenuation, 1, 1, &glstate->light.lights[i].quadraticAttenuation);
+               SETF(glprogram, glprogram->builtin_lights[i].spotCosCutoff, 1, 1, &glprogram->builtin_lights[i].oldspotCosCutoff);
+               SETF(glprogram, glprogram->builtin_lights[i].constantAttenuation, 1, 1, &glstate->light.lights[i].constantAttenuation);
+               SETF(glprogram, glprogram->builtin_lights[i].linearAttenuation, 1, 1, &glstate->light.lights[i].linearAttenuation);
+               SETF(glprogram, glprogram->builtin_lights[i].quadraticAttenuation, 1, 1, &glstate->light.lights[i].quadraticAttenuation);
             }
             if(glprogram->builtin_lightprod[0][i].has) {
                 GLfloat tmp[4];
                 vector4_mult(glstate->material.front.ambient, glstate->light.lights[i].ambient, tmp); //TODO: Check that
-                GoUniformfv(glprogram, glprogram->builtin_lightprod[0][i].ambient, 4, 1, tmp);
+                SETF(glprogram, glprogram->builtin_lightprod[0][i].ambient, 4, 1, tmp);
                 vector4_mult(glstate->material.front.diffuse, glstate->light.lights[i].diffuse, tmp);
-                GoUniformfv(glprogram, glprogram->builtin_lightprod[0][i].diffuse, 4, 1, tmp);
+                SETF(glprogram, glprogram->builtin_lightprod[0][i].diffuse, 4, 1, tmp);
                 vector4_mult(glstate->material.front.specular, glstate->light.lights[i].specular, tmp);
-                GoUniformfv(glprogram, glprogram->builtin_lightprod[0][i].specular, 4, 1, tmp);
+                SETF(glprogram, glprogram->builtin_lightprod[0][i].specular, 4, 1, tmp);
             }
             if(glprogram->builtin_lightprod[1][i].has) {
                 GLfloat tmp[4];
                 vector4_mult(glstate->material.back.ambient, glstate->light.lights[i].ambient, tmp); //TODO: Check that
-                GoUniformfv(glprogram, glprogram->builtin_lightprod[1][i].ambient, 4, 1, tmp);
+                SETF(glprogram, glprogram->builtin_lightprod[1][i].ambient, 4, 1, tmp);
                 vector4_mult(glstate->material.back.diffuse, glstate->light.lights[i].diffuse, tmp);
-                GoUniformfv(glprogram, glprogram->builtin_lightprod[1][i].diffuse, 4, 1, tmp);
+                SETF(glprogram, glprogram->builtin_lightprod[1][i].diffuse, 4, 1, tmp);
                 vector4_mult(glstate->material.back.specular, glstate->light.lights[i].specular, tmp);
-                GoUniformfv(glprogram, glprogram->builtin_lightprod[1][i].specular, 4, 1, tmp);
+                SETF(glprogram, glprogram->builtin_lightprod[1][i].specular, 4, 1, tmp);
             }
         }
         if(glprogram->builtin_lightmodel.ambient!=-1) {
-            GoUniformfv(glprogram, glprogram->builtin_lightmodel.ambient, 4, 1, glstate->light.ambient);
+            SETF(glprogram, glprogram->builtin_lightmodel.ambient, 4, 1, glstate->light.ambient);
         }
         if(glprogram->builtin_material[0].has) {
-            GoUniformfv(glprogram, glprogram->builtin_material[0].emission, 4, 1, glstate->material.front.emission);
-            GoUniformfv(glprogram, glprogram->builtin_material[0].ambient, 4, 1, glstate->material.front.ambient);
-            GoUniformfv(glprogram, glprogram->builtin_material[0].diffuse, 4, 1, glstate->material.front.diffuse);
-            GoUniformfv(glprogram, glprogram->builtin_material[0].specular, 4, 1, glstate->material.front.specular);
-            GoUniformfv(glprogram, glprogram->builtin_material[0].shininess, 1, 1, &glstate->material.front.shininess);
-            GoUniformfv(glprogram, glprogram->builtin_material[0].alpha, 1, 1, &glstate->material.front.diffuse[3]);
+            SETF(glprogram, glprogram->builtin_material[0].emission, 4, 1, glstate->material.front.emission);
+            SETF(glprogram, glprogram->builtin_material[0].ambient, 4, 1, glstate->material.front.ambient);
+            SETF(glprogram, glprogram->builtin_material[0].diffuse, 4, 1, glstate->material.front.diffuse);
+            SETF(glprogram, glprogram->builtin_material[0].specular, 4, 1, glstate->material.front.specular);
+            SETF(glprogram, glprogram->builtin_material[0].shininess, 1, 1, &glstate->material.front.shininess);
+            SETF(glprogram, glprogram->builtin_material[0].alpha, 1, 1, &glstate->material.front.diffuse[3]);
         }
         if(glprogram->builtin_material[1].has) {
-            GoUniformfv(glprogram, glprogram->builtin_material[1].emission, 4, 1, glstate->material.back.emission);
-            GoUniformfv(glprogram, glprogram->builtin_material[1].ambient, 4, 1, glstate->material.back.ambient);
-            GoUniformfv(glprogram, glprogram->builtin_material[1].diffuse, 4, 1, glstate->material.back.diffuse);
-            GoUniformfv(glprogram, glprogram->builtin_material[1].specular, 4, 1, glstate->material.back.specular);
-            GoUniformfv(glprogram, glprogram->builtin_material[1].shininess, 1, 1, &glstate->material.back.shininess);
-            GoUniformfv(glprogram, glprogram->builtin_material[1].alpha, 1, 1, &glstate->material.back.diffuse[3]);
+            SETF(glprogram, glprogram->builtin_material[1].emission, 4, 1, glstate->material.back.emission);
+            SETF(glprogram, glprogram->builtin_material[1].ambient, 4, 1, glstate->material.back.ambient);
+            SETF(glprogram, glprogram->builtin_material[1].diffuse, 4, 1, glstate->material.back.diffuse);
+            SETF(glprogram, glprogram->builtin_material[1].specular, 4, 1, glstate->material.back.specular);
+            SETF(glprogram, glprogram->builtin_material[1].shininess, 1, 1, &glstate->material.back.shininess);
+            SETF(glprogram, glprogram->builtin_material[1].alpha, 1, 1, &glstate->material.back.diffuse[3]);
         }
         if(glprogram->builtin_lightmodelprod[0].sceneColor!=-1) {
             GLfloat tmp[4];
             vector4_mult(glstate->material.front.ambient, glstate->light.ambient, tmp);  //TODO: check that
             vector4_add(tmp, glstate->material.front.emission, tmp);
-            GoUniformfv(glprogram, glprogram->builtin_lightmodelprod[0].sceneColor, 4, 1, tmp);
+            SETF(glprogram, glprogram->builtin_lightmodelprod[0].sceneColor, 4, 1, tmp);
         }
         if(glprogram->builtin_lightmodelprod[1].sceneColor!=-1) {
             GLfloat tmp[4];
             vector4_mult(glstate->material.back.ambient, glstate->light.ambient, tmp);  //TODO: check that
             vector4_add(tmp, glstate->material.back.emission, tmp);
-            GoUniformfv(glprogram, glprogram->builtin_lightmodelprod[1].sceneColor, 4, 1, tmp);
+            SETF(glprogram, glprogram->builtin_lightmodelprod[1].sceneColor, 4, 1, tmp);
         }
     }
     // Instance ID
     if(glprogram->builtin_instanceID!=-1)
     {
-        GoUniformiv(glprogram, glprogram->builtin_instanceID, 1, 1, &glstate->instanceID);
+        SETI(glprogram, glprogram->builtin_instanceID, 1, 1, &glstate->instanceID);
     }
     // fog parameters
     if(glprogram->builtin_fog.has)
     {
-        GoUniformfv(glprogram, glprogram->builtin_fog.color, 4, 1, glstate->fog.color);
-        GoUniformfv(glprogram, glprogram->builtin_fog.density, 1, 1, &glstate->fog.density);
-        GoUniformfv(glprogram, glprogram->builtin_fog.start, 1, 1, &glstate->fog.start);
-        GoUniformfv(glprogram, glprogram->builtin_fog.end, 1, 1, &glstate->fog.end);
+        SETF(glprogram, glprogram->builtin_fog.color, 4, 1, glstate->fog.color);
+        SETF(glprogram, glprogram->builtin_fog.density, 1, 1, &glstate->fog.density);
+        SETF(glprogram, glprogram->builtin_fog.start, 1, 1, &glstate->fog.start);
+        SETF(glprogram, glprogram->builtin_fog.end, 1, 1, &glstate->fog.end);
         if(glprogram->builtin_fog.scale!=-1) {
             GLfloat tmp = 1.f/(glstate->fog.end - glstate->fog.start);
-            GoUniformfv(glprogram, glprogram->builtin_fog.scale, 1, 1, &tmp);
+            SETF(glprogram, glprogram->builtin_fog.scale, 1, 1, &tmp);
         }
     }
     // clip planes
     if(glprogram->has_builtin_clipplanes)
     {
         for (int i=0; i<hardext.maxplanes; i++) {
-            GoUniformfv(glprogram, glprogram->builtin_clipplanes[i], 4, 1, glstate->planes[i]);
+            SETF(glprogram, glprogram->builtin_clipplanes[i], 4, 1, glstate->planes[i]);
         }
     }
     // check point sprite if needed
     if(glprogram->builtin_pointsprite.has)
     {
-        GoUniformfv(glprogram, glprogram->builtin_pointsprite.size, 1, 1, &glstate->pointsprite.size);
-        GoUniformfv(glprogram, glprogram->builtin_pointsprite.sizeMin, 1, 1, &glstate->pointsprite.sizeMin);
-        GoUniformfv(glprogram, glprogram->builtin_pointsprite.sizeMax, 1, 1, &glstate->pointsprite.sizeMax);
-        GoUniformfv(glprogram, glprogram->builtin_pointsprite.fadeThresholdSize, 1, 1, &glstate->pointsprite.fadeThresholdSize);
-        GoUniformfv(glprogram, glprogram->builtin_pointsprite.distanceConstantAttenuation, 1, 1, glstate->pointsprite.distance+0);
-        GoUniformfv(glprogram, glprogram->builtin_pointsprite.distanceLinearAttenuation, 1, 1, glstate->pointsprite.distance+1);
-        GoUniformfv(glprogram, glprogram->builtin_pointsprite.distanceQuadraticAttenuation, 1, 1, glstate->pointsprite.distance+2);
+        SETF(glprogram, glprogram->builtin_pointsprite.size, 1, 1, &glstate->pointsprite.size);
+        SETF(glprogram, glprogram->builtin_pointsprite.sizeMin, 1, 1, &glstate->pointsprite.sizeMin);
+        SETF(glprogram, glprogram->builtin_pointsprite.sizeMax, 1, 1, &glstate->pointsprite.sizeMax);
+        SETF(glprogram, glprogram->builtin_pointsprite.fadeThresholdSize, 1, 1, &glstate->pointsprite.fadeThresholdSize);
+        SETF(glprogram, glprogram->builtin_pointsprite.distanceConstantAttenuation, 1, 1, glstate->pointsprite.distance+0);
+        SETF(glprogram, glprogram->builtin_pointsprite.distanceLinearAttenuation, 1, 1, glstate->pointsprite.distance+1);
+        SETF(glprogram, glprogram->builtin_pointsprite.distanceQuadraticAttenuation, 1, 1, glstate->pointsprite.distance+2);
     }
     // texenv
     if(glprogram->has_builtin_texenv)
     {
-        for (int i=0; i<hardext.maxtex; i++) {
-            GoUniformfv(glprogram, glprogram->builtin_texenvcolor[i], 4, 1, glstate->texenv[i].env.color);
+        for (int i=0; i<hardext.maxtex && glprogram->texenv_mask>>i; i++) {
+            SETF(glprogram, glprogram->builtin_texenvcolor[i], 4, 1, glstate->texenv[i].env.color);
             // specific FPE
-            GoUniformfv(glprogram, glprogram->builtin_texenvrgbscale[i], 1, 1, &glstate->texenv[i].env.rgb_scale);
-            GoUniformfv(glprogram, glprogram->builtin_texenvalphascale[i], 1, 1, &glstate->texenv[i].env.alpha_scale);
+            SETF(glprogram, glprogram->builtin_texenvrgbscale[i], 1, 1, &glstate->texenv[i].env.rgb_scale);
+            SETF(glprogram, glprogram->builtin_texenvalphascale[i], 1, 1, &glstate->texenv[i].env.alpha_scale);
         }
     }
     // texgen
     if(glprogram->has_builtin_texgen)
     {
-        for (int i=0; i<hardext.maxtex; i++) {
-            GoUniformfv(glprogram, glprogram->builtin_eye[0][i], 4, 1, glstate->texgen[i].S_E);
-            GoUniformfv(glprogram, glprogram->builtin_eye[1][i], 4, 1, glstate->texgen[i].T_E);
-            GoUniformfv(glprogram, glprogram->builtin_eye[2][i], 4, 1, glstate->texgen[i].R_E);
-            GoUniformfv(glprogram, glprogram->builtin_eye[3][i], 4, 1, glstate->texgen[i].Q_E);
-            GoUniformfv(glprogram, glprogram->builtin_obj[0][i], 4, 1, glstate->texgen[i].S_O);
-            GoUniformfv(glprogram, glprogram->builtin_obj[1][i], 4, 1, glstate->texgen[i].T_O);
-            GoUniformfv(glprogram, glprogram->builtin_obj[2][i], 4, 1, glstate->texgen[i].R_O);
-            GoUniformfv(glprogram, glprogram->builtin_obj[3][i], 4, 1, glstate->texgen[i].Q_O);
+        for (int i=0; i<hardext.maxtex && glprogram->texgen_mask>>i; i++) {
+            SETF(glprogram, glprogram->builtin_eye[0][i], 4, 1, glstate->texgen[i].S_E);
+            SETF(glprogram, glprogram->builtin_eye[1][i], 4, 1, glstate->texgen[i].T_E);
+            SETF(glprogram, glprogram->builtin_eye[2][i], 4, 1, glstate->texgen[i].R_E);
+            SETF(glprogram, glprogram->builtin_eye[3][i], 4, 1, glstate->texgen[i].Q_E);
+            SETF(glprogram, glprogram->builtin_obj[0][i], 4, 1, glstate->texgen[i].S_O);
+            SETF(glprogram, glprogram->builtin_obj[1][i], 4, 1, glstate->texgen[i].T_O);
+            SETF(glprogram, glprogram->builtin_obj[2][i], 4, 1, glstate->texgen[i].R_O);
+            SETF(glprogram, glprogram->builtin_obj[3][i], 4, 1, glstate->texgen[i].Q_O);
         }
     }
     // fpe
     if(glprogram->fpe_alpharef!=-1)
     {
         float alpharef = floorf(glstate->alpharef*255.f);
-        GoUniformfv(glprogram, glprogram->fpe_alpharef, 1, 1, &alpharef);
+        SETF(glprogram, glprogram->fpe_alpharef, 1, 1, &alpharef);
     }
-    if(glprogram->has_builtin_texsampler)
+    if(glprogram->has_builtin_texsampler && !glprogram->texsampler_set)
     {
+        glprogram->texsampler_set = 1;
         for (int i=0; i<hardext.maxtex; i++)
-            GoUniformiv(glprogram, glprogram->builtin_texsampler[i], 1, 1, &i); // very basic stuff here, but sampler needs to be a uniform...
+            SETI(glprogram, glprogram->builtin_texsampler[i], 1, 1, &i); // very basic stuff here, but sampler needs to be a uniform...
     }
     if(glprogram->has_builtin_texadjust)
     {
@@ -1449,33 +1526,57 @@ void realize_glenv(int ispoint, int first, int count, GLenum type, const void* i
             int tt = fpe_gettexture(i);
             gltexture_t* tex = (tt==-1)?NULL:glstate->texture.bound[i][tt];
             if(tex && tex->valid)
-                GoUniformfv(glprogram, glprogram->builtin_texadjust[i], 2, 1, tex->adjustxy);
+                SETF(glprogram, glprogram->builtin_texadjust[i], 2, 1, tex->adjustxy);
+        }
+    }
+    if(glprogram->has_builtin_texborder)
+    {
+        for (int i=0; i<hardext.maxtex; i++) {
+            if(glprogram->builtin_texborder[i]==-1) continue;
+            const int tt = fpe_gettexture(i);
+            gltexture_t* tex = (tt==-1)?NULL:glstate->texture.bound[i][tt];
+            if(!tex || !tex->valid) continue;
+            const glsampler_t *sampler = glstate->samplers.sampler[i]?glstate->samplers.sampler[i]:&tex->sampler;
+            const GLfloat *c = sampler->border_color;
+            // the border blends in over the outer half texel, or at once without filtering
+            GLfloat sharp = sampler->mag_filter==GL_NEAREST?4096.f:1.f;
+            GLfloat size[4] = {tex->nwidth*sharp, tex->nheight*sharp, tex->adjust?tex->adjustxy[0]:1.f, tex->adjust?tex->adjustxy[1]:1.f};
+            GLfloat color[4] = {c[0], c[1], c[2], c[3]};
+            switch(tex->fpe_format) {
+                case FPE_TEX_RGB: color[3] = 1.f; break;
+                case FPE_TEX_LUM: color[1] = color[2] = c[0]; color[3] = 1.f; break;
+                case FPE_TEX_LUM_ALPHA: color[1] = color[2] = c[0]; break;
+                case FPE_TEX_INTENSITY: color[1] = color[2] = color[3] = c[0]; break;
+                case FPE_TEX_ALPHA: color[0] = color[1] = color[2] = 0.f; break;
+            }
+            GoUniformfv(glprogram, glprogram->builtin_texborder[i], 4, 1, size);
+            GoUniformfv(glprogram, glprogram->builtin_texbordercolor[i], 4, 1, color);
         }
     }
     // oldprograms
     if(glprogram->last_vert && glprogram->last_vert->old) {
         if(glprogram->has_vtx_progenv) {
             for (int i=0; i<MAX_VTX_PROG_ENV_PARAMS; ++i)
-                GoUniformfv(glprogram, glprogram->vtx_progenv[i], 4, 1, glstate->glsl->vtx_env_params+i*4);
+                SETF(glprogram, glprogram->vtx_progenv[i], 4, 1, glstate->glsl->vtx_env_params+i*4);
         }
         if(glprogram->has_vtx_progloc) {
             for (int i=0; i<MAX_VTX_PROG_LOC_PARAMS; ++i)
-                GoUniformfv(glprogram, glprogram->vtx_progloc[i], 4, 1, glprogram->last_vert->old->prog_local_params+i*4);
+                SETF(glprogram, glprogram->vtx_progloc[i], 4, 1, glprogram->last_vert->old->prog_local_params+i*4);
         }
     }
     if(glprogram->last_frag && glprogram->last_frag->old) {
         if(glprogram->has_frg_progenv) {
             for (int i=0; i<MAX_FRG_PROG_ENV_PARAMS; ++i)
-                GoUniformfv(glprogram, glprogram->frg_progenv[i], 4, 1, glstate->glsl->frg_env_params+i*4);
+                SETF(glprogram, glprogram->frg_progenv[i], 4, 1, glstate->glsl->frg_env_params+i*4);
         }
         if(glprogram->has_frg_progloc) {
             for (int i=0; i<MAX_FRG_PROG_LOC_PARAMS; ++i)
-                GoUniformfv(glprogram, glprogram->frg_progloc[i], 4, 1, glprogram->last_frag->old->prog_local_params+i*4);
+                SETF(glprogram, glprogram->frg_progloc[i], 4, 1, glprogram->last_frag->old->prog_local_params+i*4);
         }
         #define GO(A)   \
         if(glprogram->has_samplers ## A) {                                      \
             for (int i=0; i<MAX_TEX; ++i)                                       \
-                GoUniformiv(glprogram, glprogram->samplers ## A [i], 1, 1, &i); \
+                SETI(glprogram, glprogram->samplers ## A [i], 1, 1, &i); \
         }
         GO(1d)
         GO(2d)
@@ -1483,12 +1584,18 @@ void realize_glenv(int ispoint, int first, int count, GLenum type, const void* i
         GO(Cube)
         #undef GO
     }
+    #undef SETF
+    #undef SETI
+    #undef SETM3
+    #undef SETM4
+    if(glprogram->uniform_ndirty)
+        flushUniforms(glprogram);
     // set VertexAttrib if needed
     for(int i=0; i<hardext.maxvattrib; i++) 
     if(glprogram->va_size[i])   // only check used VA...
     {
         vertexattrib_t *v = &glstate->gleshard->vertexattrib[i];
-        vertexattrib_t *w = &glstate->vao->vertexattrib[i];
+        vertexattrib_t *w = &glstate->vao->vertexattrib[glprogram->va_slot[i]];
         int enabled = w->enabled;
         int dirty = 0;
         if(enabled && !w->buffer && !w->pointer) {
@@ -1511,8 +1618,8 @@ void realize_glenv(int ispoint, int first, int count, GLenum type, const void* i
             void * ptr = (void*)((uintptr_t)w->pointer + ((w->buffer)?(uintptr_t)w->buffer->data:0));
             if(dirty || v->size!=w->size || v->type!=w->type || v->normalized!=w->normalized 
                 || v->stride!=w->stride || v->buffer!=w->buffer || (w->real_buffer==0 && v->pointer!=ptr)
-                || v->real_buffer!=w->real_buffer || (w->real_buffer!=0 && v->real_pointer != w->real_pointer) 
-                || w->real_buffer!=glstate->bind_buffer.array) {
+                || v->real_buffer!=w->real_buffer || (w->real_buffer!=0 && v->real_pointer != w->real_pointer)
+                || v->integer!=w->integer) {   // the driver keeps the buffer with the pointer, whatever is bound now
                 if((w->size==GL_BGRA || w->type==GL_DOUBLE) && scratch->size<8) { 
                     // need to adjust, so first need the min/max (a shame as I already must have that somewhere)
                     int imin, imax;
@@ -1571,7 +1678,7 @@ void realize_glenv(int ispoint, int first, int count, GLenum type, const void* i
             }
         } else {
             // single value case
-            char* current = (char*)glstate->vavalue[i];
+            char* current = (char*)glstate->vavalue[glprogram->va_slot[i]];
             GLfloat tmp[4] = {0.0f, 0.0f, 0.0f, 1.0f};
             if(w->divisor && w->enabled) {
                 current = (char*)((uintptr_t)w->pointer + ((w->buffer)?(uintptr_t)w->buffer->data:0));
@@ -1716,6 +1823,8 @@ void builtin_Init(program_t *glprogram) {
         }
         glprogram->builtin_texsampler[i] = -1;
         glprogram->builtin_texadjust[i] = -1;
+        glprogram->builtin_texborder[i] = -1;
+        glprogram->builtin_texbordercolor[i] = -1;
     }
     glprogram->builtin_fog.color = -1;
     glprogram->builtin_fog.density = -1;
@@ -1777,6 +1886,8 @@ const char* fpetexSampler_code = "_gl4es_TexSampler_";
 const char* fpetexenvRGBScale_code = "_gl4es_TexEnvRGBScale_";
 const char* fpetexenvAlphaScale_code = "_gl4es_TexEnvAlphaScale_";
 const char* fpetexAdjust_code = "_gl4es_TexAdjust_";
+const char* fpetexBorder_code = "_gl4es_TexBorder_";
+const char* fpetexBorderColor_code = "_gl4es_TexBorderColor_";
 const char* fog_code = "_gl4es_Fog.";
 const char* vtx_progenv_noa = "_gl4es_Vertex_ProgramEnv_";
 const char* vtx_progenv_arr = "_gl4es_Vertex_ProgramEnv[";
@@ -2090,6 +2201,28 @@ int builtin_CheckUniform(program_t *glprogram, char* name, GLint id, int size) {
         if(n>=0 && n<hardext.maxtex) {
             glprogram->builtin_texadjust[n] = id;
             glprogram->has_builtin_texadjust = 1;
+            return 1;
+        }
+    }
+    if(strncmp(name, fpetexBorder_code, strlen(fpetexBorder_code))==0) {
+        int l = strlen(fpetexBorder_code);
+        int n = name[l]-'0';
+        if(name[l+1]>='0' && name[l+1]<='9')
+            n = n*10 + name[l+1]-'0';
+        if(n>=0 && n<hardext.maxtex) {
+            glprogram->builtin_texborder[n] = id;
+            glprogram->has_builtin_texborder = 1;
+            return 1;
+        }
+    }
+    if(strncmp(name, fpetexBorderColor_code, strlen(fpetexBorderColor_code))==0) {
+        int l = strlen(fpetexBorderColor_code);
+        int n = name[l]-'0';
+        if(name[l+1]>='0' && name[l+1]<='9')
+            n = n*10 + name[l+1]-'0';
+        if(n>=0 && n<hardext.maxtex) {
+            glprogram->builtin_texbordercolor[n] = id;
+            glprogram->has_builtin_texborder = 1;
             return 1;
         }
     }

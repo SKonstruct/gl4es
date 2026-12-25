@@ -98,7 +98,7 @@ void* NewGLState(void* shared_glstate, int es2only) {
     }
     // set all VAValue to default
     GLfloat vadefault[] = {0.0f, 0.0f, 0.0f, 1.0f};
-    for (int i=0; i<MAX_VATTRIB; ++i)
+    for (int i=0; i<VAO_VATTRIB; ++i)
         memcpy(glstate->vavalue[i], vadefault, sizeof(vadefault));
     // set shortcut
     glstate->vertex = glstate->vavalue[ATT_VERTEX];
@@ -607,6 +607,7 @@ void DeleteGLState(void* oldstate) {
         }
     }
     free(state->gleshard);  // Not shared!
+    free(state->fpe_memo);
     // get extensions
     if(state->extensions)
         free(state->extensions);

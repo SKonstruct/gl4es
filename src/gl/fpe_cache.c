@@ -31,14 +31,11 @@
 #endif
 
 static const char PSA_SIGN[] = "GL4ES PrecompiledShaderArchive";
-#define CACHE_VERSION 113
+#define CACHE_VERSION 115
 
 static kh_inline khint_t _hash_fpe(fpe_state_t *p)
 {
-    const char* s = (const char*)p;
-    khint_t h = (khint_t)*s;
-    for (int i=1 ; i<sizeof(fpe_state_t); ++i) h = (h << 5) - h + (khint_t)*(++s);
-    return h;
+    return (khint_t)fpe_HashState(p);
 }
 
 #define kh_fpe_hash_func(key) _hash_fpe(key)
@@ -61,6 +58,7 @@ fpe_cache_t* fpe_NewCache() {
 
 void fpe_disposeCache(fpe_cache_t* cache, int freeprog) {
     if(!cache) return;
+    fpe_ForgetPrograms();
     fpe_fpe_t *m;
     kh_foreach_value(cache, m, 
         if(freeprog) {
@@ -296,6 +294,7 @@ void fpe_AddProgramPSA(GLuint program, fpe_state_t* state)
         free(p2->prog);
         p2->prog = NULL;
         free(p2);
+        kh_key(psa->cache, k) = &p->state;  // the old key was inside p2
     }
     kh_value(psa->cache, k) = p;
     // all done

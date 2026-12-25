@@ -208,9 +208,16 @@ void deleteProgram(program_t *glprogram, khint_t k_program) {
     // clean cache
     if(glprogram->cache.cache)
         free(glprogram->cache.cache);
+    free(glprogram->uniform_loc);
+    free(glprogram->uniform_dirty);
+    fpe_ForgetPrograms();
     // clean fpe cache if it exist
     if(glprogram->fpe_cache)
         fpe_disposeCache((fpe_cache_t*)glprogram->fpe_cache, 1);
+    if(glstate->glsl->glprogram==glprogram) {
+        glstate->glsl->program = 0;
+        glstate->glsl->glprogram = NULL;
+    }
     // delete program
     kh_del(programlist, glstate->glsl->programs, k_program);
     free(glprogram);
@@ -224,6 +231,13 @@ void APIENTRY_GL4ES gl4es_glDeleteProgram(GLuint program) {
     // send to hardware
     LOAD_GLES2(glDeleteProgram);
     if(gles_glDeleteProgram) {
+        if(glstate->gleshard->program == glprogram->id) {
+            // nothing may take a later program with the same name for the current one
+            LOAD_GLES2(glUseProgram);
+            gles_glUseProgram(0);
+            glstate->gleshard->program = 0;
+            glstate->gleshard->glprogram = NULL;
+        }
         gles_glDeleteProgram(glprogram->id);
         errorGL();
     } else
@@ -582,6 +596,49 @@ static void clear_program(program_t *glprogram)
     }
     memset(glprogram->texunits, 0, sizeof(glprogram->texunits));
     glprogram->cache.size = 0;  // reset cache buffer
+    if(glprogram->fpe_cache) {  // the programs derived from the old shaders
+        fpe_disposeCache((fpe_cache_t*)glprogram->fpe_cache, 1);
+        glprogram->fpe_cache = NULL;
+    }
+    memset(glprogram->va_size, 0, sizeof(glprogram->va_size));
+    glprogram->uniform_nloc = 0;
+    glprogram->uniform_ndirty = 0;
+    ++glprogram->uniform_gen;
+    fpe_ForgetPrograms();
+}
+
+// What each draw needs to find uniforms quickly, once they are all known
+static void index_uniforms(program_t *glprogram)
+{
+    khash_t(uniformlist) *uniforms = glprogram->uniform;
+    uniform_t *m;
+    khint_t k;
+    GLuint nloc = 0;
+    kh_foreach_value(uniforms, m,
+        if(m->id >= nloc && m->id < 4096) nloc = m->id+1;
+    )
+    free(glprogram->uniform_loc);
+    glprogram->uniform_loc = (uniform_t**)calloc(nloc?nloc:1, sizeof(uniform_t*));
+    glprogram->uniform_nloc = glprogram->uniform_loc?nloc:0;
+    kh_foreach_value(uniforms, m,
+        if(m->id < glprogram->uniform_nloc) glprogram->uniform_loc[m->id] = m;
+        m->base = m;
+        if(m->type==GL_FLOAT_MAT4 && m->elem) {
+            k = kh_get(uniformlist, uniforms, m->id-m->elem);
+            uniform_t *b = (k==kh_end(uniforms))?NULL:kh_value(uniforms, k);
+            if(b && b->internal_id==m->internal_id && !b->elem) m->base = b;
+        }
+    )
+    glprogram->texmat_mask = glprogram->texenv_mask = glprogram->texgen_mask = 0;
+    glprogram->texsampler_set = 0;
+    for (int i=0; i<MAX_TEX; i++) {
+        for (int j=0; j<4; j++) {
+            if(glprogram->builtin_matrix[MAT_T0+i*4+j]!=-1) glprogram->texmat_mask |= 1u<<i;
+            if(glprogram->builtin_eye[j][i]!=-1 || glprogram->builtin_obj[j][i]!=-1) glprogram->texgen_mask |= 1u<<i;
+        }
+        if(glprogram->builtin_texenvcolor[i]!=-1 || glprogram->builtin_texenvrgbscale[i]!=-1 || glprogram->builtin_texenvalphascale[i]!=-1)
+            glprogram->texenv_mask |= 1u<<i;
+    }
 }
 
 static void fill_program(program_t *glprogram)
@@ -676,6 +733,7 @@ static void fill_program(program_t *glprogram)
             if(m->type == GL_SAMPLER_2D || m->type == GL_SAMPLER_CUBE)
                 memset((char*)glprogram->cache.cache+m->cache_offs, 0xff, m->cache_size);
         )
+        index_uniforms(glprogram);
     }
 
     // Grab all Attrib
@@ -708,6 +766,7 @@ static void fill_program(program_t *glprogram)
                 glattribloc->real_index = i;
                 int builtin = builtin_CheckVertexAttrib(glprogram, name, id);
                 glprogram->va_size[id] = n_uniform(type); // same as uniform
+                glprogram->va_slot[id] = builtin ? id : ATT_GENERIC(id);
                 DBG(printf(" attrib #%d : \"%s\"%s type=%s size=%d\n", id, glattribloc->name, builtin?" (builtin) ":"", PrintEnum(glattribloc->type), glattribloc->size);)
             }
         }
@@ -809,7 +868,7 @@ static int attrib_token(const char **pp, char *out, size_t cap) {
 
 // A shader's own attributes (skin weights, tangents) are given slots no built-in array uses. Left to the driver they
 // land on 3 and 4, which gl4es also uses for the colour arrays, so a mesh with vertex colours overwrote its bone weights.
-static void bind_user_attribs(program_t *glprogram, char (*appbound)[64], int nappbound) {
+static void bind_user_attribs(program_t *glprogram, char (*appbound)[64], const int *apploc, int nappbound) {
     if (hardext.maxvattrib <= 8 || !glprogram->last_vert || !glprogram->last_vert->converted) return;
     static const int slots[] = {6, 7, 1};
     int used = 0;
@@ -828,7 +887,9 @@ static void bind_user_attribs(program_t *glprogram, char (*appbound)[64], int na
         if (!strncmp(name,"_gl4es_",7) || !strncmp(name,"gl_",3)) continue;
         int bound = 0;
         for (int b = 0; b < nappbound; b++) if (!strcmp(appbound[b], name)) bound = 1;
-        if (!bound) gl4es_glBindAttribLocation(glprogram->id, slots[used++], name);
+        if (bound) continue;
+        for (int b = 0; b < nappbound; b++) if (used < 3 && apploc[b] == slots[used]) { used++; b = -1; }
+        if (used < 3) gl4es_glBindAttribLocation(glprogram->id, slots[used++], name);
     }
 }
 
@@ -840,12 +901,14 @@ void APIENTRY_GL4ES gl4es_glLinkProgram(GLuint program) {
     noerrorShim();
 
     // The app's own glBindAttribLocation names survive in the driver; the cache is rebuilt from it below.
-    char appbound[8][64];
+    char appbound[MAX_VATTRIB][64];
+    int apploc[MAX_VATTRIB];
     int nappbound = 0;
     if (glprogram->attribloc) {
         attribloc_t *m;
         kh_foreach_value(glprogram->attribloc, m,
-            if (m->real_index == -1 && m->name && nappbound < 8) { strncpy(appbound[nappbound], m->name, 63); appbound[nappbound++][63] = 0; })
+            if (m->name && strncmp(m->name, "_gl4es_", 7) && nappbound < MAX_VATTRIB) {
+                strncpy(appbound[nappbound], m->name, 63); appbound[nappbound][63] = 0; apploc[nappbound++] = m->index; })
     }
     clear_program(glprogram);
 
@@ -895,7 +958,7 @@ void APIENTRY_GL4ES gl4es_glLinkProgram(GLuint program) {
             if(attribute)
                 gl4es_glBindAttribLocation(glprogram->id, i, attribute);
         }
-    bind_user_attribs(glprogram, appbound, nappbound);
+    bind_user_attribs(glprogram, appbound, apploc, nappbound);
     // ok, continue with linking
     LOAD_GLES2(glLinkProgram);
     if(gles_glLinkProgram) {
@@ -955,6 +1018,8 @@ void APIENTRY_GL4ES gl4es_glValidateProgram(GLuint program) {
     if(gles_glValidateProgram) {
         LOAD_GLES(glGetError);
         LOAD_GLES2(glGetProgramiv);
+        APPLY_PROGRAM(program, glprogram);
+        flushUniforms(glprogram);
         gles_glValidateProgram(glprogram->id);
         GLenum err = gles_glGetError();
         gles_glGetProgramiv(glprogram->id, GL_VALIDATE_STATUS, (GLint *) &glprogram->valid_result);

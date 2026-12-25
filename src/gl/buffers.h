@@ -139,6 +139,11 @@ typedef enum {
     COMP_MAX
 } compressed_attrib_t;
 
+// The app's generic attributes are kept apart from the built-in arrays, as desktop GL does: glTexCoordPointer on unit 1
+// must not overwrite glVertexAttribPointer(9). Only generic 0 is the vertex array.
+#define VAO_VATTRIB (2*MAX_VATTRIB)
+#define ATT_GENERIC(i) ((i)?(MAX_VATTRIB+(i)):0)
+
 #define ATT_VERTEX ((hardext.maxvattrib>8)?ARB_VERTEX:COMP_VERTEX)
 #define ATT_NORMAL ((hardext.maxvattrib>8)?ARB_NORMAL:COMP_NORMAL)
 #define ATT_COLOR ((hardext.maxvattrib>8)?ARB_COLOR:COMP_COLOR)
@@ -213,7 +218,7 @@ typedef struct {
     pointer_cache_t tex[MAX_TEX];
     int cache_count;
     // Vertex Attrib
-    vertexattrib_t  vertexattrib[MAX_VATTRIB];
+    vertexattrib_t  vertexattrib[VAO_VATTRIB];
     // TODO: Cache VA also?
 } glvao_t;
 

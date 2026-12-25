@@ -562,10 +562,11 @@ char* ConvertShader(const char* pEntry, int isVertex, shaderconv_need_t *need)
   int derivatives = (strstr(pBuffer, "dFdx(") || strstr(pBuffer, "dFdy(") || strstr(pBuffer, "fwidth("))?1:0;
   const char* GLESUseDerivative = "#extension GL_OES_standard_derivatives : enable\n";
   // complete fake value... A better thing should be use....
-  const char* GLESFakeDerivative = "float dFdx(float p) {return 0.0001;}\nvec2 dFdx(vec2 p) {return vec2(0.0001);}\nvec3 dFdx(vec3 p) {return vec3(0.0001);}\n"
-  "float dFdy(float p) {return 0.0001;}\nvec2 dFdy(vec2 p) {return vec2(0.0001);}\nvec3 dFdy(vec3 p) {return vec3(0.0001);}\n"
-  "float fwidth(float p) {return abs(dFdx(p))+abs(dFdy(p));}\nvec2 fwidth(vec2 p) {return abs(dFdx(p))+abs(dFdy(p));}\n"
-  "vec3 fwidth(vec3 p) {return abs(dFdx(p))+abs(dFdy(p));}\n";
+  // under their own names: a compiler that knows the built-ins refuses to have them redefined, even without the extension
+  const char* GLESFakeDerivative = "float _gl4es_dFdx(float p) {return float(0.0001);}\nvec2 _gl4es_dFdx(vec2 p) {return vec2(0.0001);}\nvec3 _gl4es_dFdx(vec3 p) {return vec3(0.0001);}\nvec4 _gl4es_dFdx(vec4 p) {return vec4(0.0001);}\n"
+  "float _gl4es_dFdy(float p) {return float(0.0001);}\nvec2 _gl4es_dFdy(vec2 p) {return vec2(0.0001);}\nvec3 _gl4es_dFdy(vec3 p) {return vec3(0.0001);}\nvec4 _gl4es_dFdy(vec4 p) {return vec4(0.0001);}\n"
+  "float _gl4es_fwidth(float p) {return float(0.0002);}\nvec2 _gl4es_fwidth(vec2 p) {return vec2(0.0002);}\nvec3 _gl4es_fwidth(vec3 p) {return vec3(0.0002);}\nvec4 _gl4es_fwidth(vec4 p) {return vec4(0.0002);}\n"
+  "#define dFdx _gl4es_dFdx\n#define dFdy _gl4es_dFdy\n#define fwidth _gl4es_fwidth\n";
   if (derivatives) {
     /* If #extension is used, it should be placed before the second line of the header. */
     if(hardext.derivatives)
@@ -754,6 +755,11 @@ char* ConvertShader(const char* pEntry, int isVertex, shaderconv_need_t *need)
   }
   // builtin varying
   int nvarying = 0;
+  static const char* const outcolors[] = {"gl_FrontColor", "gl_BackColor", "gl_FrontSecondaryColor", "gl_BackSecondaryColor"};
+  int outcolor = 0;
+  if(isVertex)
+    for (int i=0; i<4; ++i)
+      if(gl4es_find_string(Tmp, outcolors[i])) outcolor |= 1<<i;
   if(strstr(Tmp, "gl_Color") || need->need_color) {
     if(need->need_color<1) need->need_color = 1;
     Tmp = gl4es_inplace_replace(Tmp, &tmpsize, "gl_Color", (need->need_color==1)?"gl_FrontColor":"(gl_FrontFacing?gl_FrontColor:gl_BackColor)");
@@ -1247,6 +1253,19 @@ char* ConvertShader(const char* pEntry, int isVertex, shaderconv_need_t *need)
   GO(3D)
   GO(Cube)
   #undef GO
+
+  // OpenGL clamps the colors a vertex shader writes; GLES interpolates them as they are, and an alpha over 1 fails a GL_EQUAL test
+  if(outcolor) {
+    Tmp = gl4es_inplace_replace(Tmp, &tmpsize, "main", "_gl4es_colormain");
+    Tmp = gl4es_append(Tmp, &tmpsize, "\nvoid main() {\n _gl4es_colormain();\n");
+    for (int i=0; i<4; ++i)
+      if(outcolor&(1<<i)) {
+        char S[120];
+        sprintf(S, " _gl4es_%s = clamp(_gl4es_%s, 0.0, 1.0);\n", outcolors[i]+3, outcolors[i]+3);
+        Tmp = gl4es_append(Tmp, &tmpsize, S);
+      }
+    Tmp = gl4es_append(Tmp, &tmpsize, "}\n");
+  }
 
   // non-square matrix handling
   // the square one first

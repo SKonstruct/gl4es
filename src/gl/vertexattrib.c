@@ -26,7 +26,7 @@ void APIENTRY_GL4ES gl4es_glVertexAttribPointer(GLuint index, GLint size, GLenum
         return;
     }
     // TODO: test Type also
-    vertexattrib_t *v = &glstate->vao->vertexattrib[index];
+    vertexattrib_t *v = &glstate->vao->vertexattrib[ATT_GENERIC(index)];
     noerrorShim();
     if(stride==0) stride=((size==GL_BGRA)?4:size)*gl_sizeof(type);
     v->size = size;
@@ -57,7 +57,7 @@ void APIENTRY_GL4ES gl4es_glVertexAttribIPointer(GLuint index, GLint size, GLenu
         return;
     }
     // TODO: test Type also
-    vertexattrib_t *v = &glstate->vao->vertexattrib[index];
+    vertexattrib_t *v = &glstate->vao->vertexattrib[ATT_GENERIC(index)];
     noerrorShim();
     if(stride==0) stride=((size==GL_BGRA)?4:size)*gl_sizeof(type);
     v->size = size;
@@ -83,7 +83,7 @@ void APIENTRY_GL4ES gl4es_glEnableVertexAttribArray(GLuint index) {
         errorShim(GL_INVALID_VALUE);
         return;
     }
-    glstate->vao->vertexattrib[index].enabled = 1;
+    glstate->vao->vertexattrib[ATT_GENERIC(index)].enabled = 1;
 }
 void APIENTRY_GL4ES gl4es_glDisableVertexAttribArray(GLuint index) {
     DBG(printf("glDisableVertexAttrib(%d)\n", index);)
@@ -93,7 +93,7 @@ void APIENTRY_GL4ES gl4es_glDisableVertexAttribArray(GLuint index) {
         errorShim(GL_INVALID_VALUE);
         return;
     }
-    glstate->vao->vertexattrib[index].enabled = 0;
+    glstate->vao->vertexattrib[ATT_GENERIC(index)].enabled = 0;
 }
 
 // TODO: move the sending of the data to the Hardware when drawing, to cache change of state
@@ -113,11 +113,11 @@ void APIENTRY_GL4ES gl4es_glVertexAttrib4fv(GLuint index, const GLfloat *v) {
         return;
     }
     // test if changed
-    if(memcmp(glstate->vavalue[index], v, 4*sizeof(GLfloat))==0) {
+    if(memcmp(glstate->vavalue[ATT_GENERIC(index)], v, 4*sizeof(GLfloat))==0) {
         noerrorShim();
         return;
     }
-    memcpy(glstate->vavalue[index], v, 4*sizeof(GLfloat));
+    memcpy(glstate->vavalue[ATT_GENERIC(index)], v, 4*sizeof(GLfloat));
 }
 
 #define GetVertexAttrib(suffix, Type, factor) \
@@ -130,33 +130,33 @@ void APIENTRY_GL4ES gl4es_glGetVertexAttrib##suffix##v(GLuint index, GLenum pnam
     noerrorShim(); \
     switch(pname) { \
         case GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING: \
-            *params=(glstate->vao->vertexattrib[index].buffer)?glstate->vao->vertexattrib[index].buffer->buffer:0; \
+            *params=(glstate->vao->vertexattrib[ATT_GENERIC(index)].buffer)?glstate->vao->vertexattrib[ATT_GENERIC(index)].buffer->buffer:0; \
             return; \
         case GL_VERTEX_ATTRIB_ARRAY_ENABLED: \
-            *params=(glstate->vao->vertexattrib[index].enabled)?1:0; \
+            *params=(glstate->vao->vertexattrib[ATT_GENERIC(index)].enabled)?1:0; \
             return; \
         case GL_VERTEX_ATTRIB_ARRAY_SIZE: \
-            *params=glstate->vao->vertexattrib[index].size; \
+            *params=glstate->vao->vertexattrib[ATT_GENERIC(index)].size; \
             return; \
         case GL_VERTEX_ATTRIB_ARRAY_STRIDE: \
-            *params=glstate->vao->vertexattrib[index].stride; \
+            *params=glstate->vao->vertexattrib[ATT_GENERIC(index)].stride; \
             return; \
         case GL_VERTEX_ATTRIB_ARRAY_TYPE: \
-            *params=glstate->vao->vertexattrib[index].type; \
+            *params=glstate->vao->vertexattrib[ATT_GENERIC(index)].type; \
             return; \
         case GL_VERTEX_ATTRIB_ARRAY_NORMALIZED: \
-            *params=glstate->vao->vertexattrib[index].normalized; \
+            *params=glstate->vao->vertexattrib[ATT_GENERIC(index)].normalized; \
             return; \
         case GL_CURRENT_VERTEX_ATTRIB: \
-            if(glstate->vao->vertexattrib[index].normalized) \
+            if(glstate->vao->vertexattrib[ATT_GENERIC(index)].normalized) \
                 for (int i=0; i<4; i++) \
-                    *params=glstate->vavalue[index][i]*factor; \
+                    *params=glstate->vavalue[ATT_GENERIC(index)][i]*factor; \
             else    \
                 for (int i=0; i<4; i++) \
-                    *params=glstate->vavalue[index][i]; \
+                    *params=glstate->vavalue[ATT_GENERIC(index)][i]; \
             return; \
         case GL_VERTEX_ATTRIB_ARRAY_DIVISOR: \
-            *params=glstate->vao->vertexattrib[index].divisor; \
+            *params=glstate->vao->vertexattrib[ATT_GENERIC(index)].divisor; \
             return; \
     } \
     errorShim(GL_INVALID_ENUM); \
@@ -178,7 +178,7 @@ void APIENTRY_GL4ES gl4es_glGetVertexAttribPointerv(GLuint index, GLenum pname, 
         errorShim(GL_INVALID_ENUM);
         return;
     }
-    *pointer = (GLvoid*)glstate->vao->vertexattrib[index].pointer;
+    *pointer = (GLvoid*)glstate->vao->vertexattrib[ATT_GENERIC(index)].pointer;
     noerrorShim();
 }
 
@@ -189,7 +189,7 @@ void APIENTRY_GL4ES gl4es_glVertexAttribDivisor(GLuint index, GLuint divisor) {
         errorShim(GL_INVALID_VALUE);
         return;
     }
-    glstate->vao->vertexattrib[index].divisor = divisor;
+    glstate->vao->vertexattrib[ATT_GENERIC(index)].divisor = divisor;
 }
 
 AliasExport(void,glVertexAttribPointer,,(GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, const GLvoid * pointer));
